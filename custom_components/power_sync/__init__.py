@@ -23239,6 +23239,7 @@ class PriceRecommendationView(HomeAssistantView):
                 get_price_recommendation,
                 _calculate_solar_surplus,
             )
+            from .automations.live_status import known_home_battery_soc
             from .solar_surplus_config import (
                 get_solar_surplus_min_battery_soc,
                 get_stored_solar_surplus_config,
@@ -23247,10 +23248,15 @@ class PriceRecommendationView(HomeAssistantView):
             entry_id = self._config_entry.entry_id
             entry_data = self._hass.data.get(DOMAIN, {}).get(entry_id, {})
 
-            live_status, site_kw, current_ev_power_kw, _ev_soc = _surplus_view_site(
+            live_status, _site_kw, current_ev_power_kw, _ev_soc = _surplus_view_site(
                 self._hass, self._config_entry, entry_data,
             )
-            battery_soc = site_kw["battery_soc"]
+            battery_soc = known_home_battery_soc(live_status)
+            if battery_soc is None:
+                return web.json_response({
+                    "success": False,
+                    "error": "Site telemetry or battery level unavailable",
+                }, status=503)
 
             solar_config = get_stored_solar_surplus_config(entry_data)
             home_battery_minimum = get_solar_surplus_min_battery_soc(solar_config)

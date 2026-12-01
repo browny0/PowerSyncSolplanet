@@ -10,6 +10,25 @@ from types import SimpleNamespace
 INIT = Path(__file__).parents[1] / "custom_components/power_sync/__init__.py"
 
 
+def _load_surplus_view_site(tree, live_status_module, namespace):
+    from datetime import datetime, timezone
+
+    helper = copy.deepcopy(next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "_surplus_view_site"
+    ))
+    helper.returns = None
+    helper.body = [
+        node for node in helper.body if not isinstance(node, ast.ImportFrom)
+    ]
+    namespace["site_live_status"] = live_status_module.site_live_status
+    namespace["dt_util"] = SimpleNamespace(utcnow=lambda: datetime.now(timezone.utc))
+    exec(
+        compile(ast.fix_missing_locations(ast.Module(body=[helper], type_ignores=[])), str(INIT), "exec"),
+        namespace,
+    )
+
+
 def test_no_view_computes_surplus_with_a_hardcoded_zero_ev_draw():
     calls = [
         node for node in ast.walk(ast.parse(INIT.read_text()))
@@ -116,30 +135,6 @@ def test_solar_status_uses_normalized_solplanet_telemetry_and_ev_power():
     live_status, configured = live_status_module.site_live_status(entry_data)
     assert configured is True
     assert live_status is not None
-    actions_path = INIT.parent / "automations" / "actions.py"
-    actions_tree = ast.parse(actions_path.read_text())
-    get_live_status = copy.deepcopy(next(
-        node for node in actions_tree.body
-        if isinstance(node, ast.AsyncFunctionDef)
-        and node.name == "_get_tesla_live_status"
-    ))
-    get_live_status.returns = None
-    for arg in get_live_status.args.args:
-        arg.annotation = None
-    get_live_status = StripImports().visit(get_live_status)
-    live_namespace = {
-        "DOMAIN": "power_sync",
-        "dt_util": SimpleNamespace(utcnow=lambda: datetime.now(timezone.utc)),
-        "site_live_status": live_status_module.site_live_status,
-    }
-    exec(
-        compile(
-            ast.fix_missing_locations(ast.Module(body=[get_live_status], type_ignores=[])),
-            str(actions_path),
-            "exec",
-        ),
-        live_namespace,
-    )
     calculations = []
 
     def calculate(status, ev_power, config):
@@ -150,11 +145,12 @@ def test_solar_status_uses_normalized_solplanet_telemetry_and_ev_power():
         "DOMAIN": "power_sync",
         "_dynamic_ev_state": {},
         "_calculate_solar_surplus": calculate,
-        "_get_tesla_live_status": live_namespace["_get_tesla_live_status"],
+        "_LOGGER": logging.getLogger(__name__),
         "get_stored_solar_surplus_config": lambda _: {"surplus_calculation": "direct"},
         "_get_ev_vehicle_status": lambda *_: {"ev_power_kw": 2.0, "ev_soc": 70},
         "web": SimpleNamespace(json_response=lambda data, **_: data),
     }
+    _load_surplus_view_site(tree, live_status_module, namespace)
     exec(compile(module, str(INIT), "exec"), namespace)
     result = asyncio.run(namespace["get"](SimpleNamespace(_hass=hass), None))
 
@@ -202,9 +198,6 @@ def test_price_recommendation_uses_solplanet_site_and_rejects_missing_telemetry(
     )
     calculations = []
 
-    async def get_live_status(_hass, _entry):
-        return live_status_module.site_live_status(entry_data)[0]
-
     def calculate(status, ev_power, config):
         calculations.append((status, ev_power, config))
         return 4.5
@@ -214,17 +207,17 @@ def test_price_recommendation_uses_solplanet_site_and_rejects_missing_telemetry(
         "CONF_ELECTRICITY_PROVIDER": "electricity_provider",
         "BYD_INTEGRATION": "byd",
         "_LOGGER": logging.getLogger(__name__),
-        "_get_tesla_live_status": get_live_status,
         "known_home_battery_soc": live_status_module.known_home_battery_soc,
         "get_stored_solar_surplus_config": lambda _: {"method": "direct"},
         "get_solar_surplus_min_battery_soc": lambda _: 50,
-        "_get_ev_vehicle_status": lambda *_: {"ev_power_kw": 2.0},
+        "_get_ev_vehicle_status": lambda *_: {"ev_power_kw": 2.0, "ev_soc": None},
         "_calculate_solar_surplus": calculate,
         "get_price_recommendation": lambda **kwargs: {"surplus_kw": kwargs["surplus_kw"]},
         "web": SimpleNamespace(
             json_response=lambda data, **kwargs: (data, kwargs.get("status", 200))
         ),
     }
+    _load_surplus_view_site(tree, live_status_module, namespace)
     exec(
         compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])), str(INIT), "exec"),
         namespace,
@@ -243,6 +236,10 @@ def test_price_recommendation_uses_solplanet_site_and_rejects_missing_telemetry(
     assert status == 503
     assert result["success"] is False
     coordinator.last_update_success = True
+    coordinator.data["battery_level"] = 0
+    result, status = asyncio.run(namespace["get"](obj, None))
+    assert status == 200
+    assert result["battery_soc"] == 0
     coordinator.data["battery_level"] = None
     result, status = asyncio.run(namespace["get"](obj, None))
     assert status == 503
