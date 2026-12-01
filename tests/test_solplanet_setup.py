@@ -18,6 +18,7 @@ INIT_PATH = (
     / "power_sync"
     / "__init__.py"
 )
+SENSOR_PATH = INIT_PATH.parent / "sensor.py"
 
 
 def _contains_call(node: ast.AST, function_name: str) -> bool:
@@ -105,6 +106,57 @@ def test_solplanet_setup_reads_persisted_battery_values():
     assert "_entry_value(CONF_SOLPLANET_INVERTER_AC_LIMIT_KW)" in branch_source
     assert "DEFAULT_SOLPLANET_BATTERY_CAPACITY_KWH" not in branch_source
     assert "DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW" not in branch_source
+
+
+def test_solplanet_runtime_selects_solplanet_coordinator_for_energy_sensors():
+    setup = next(
+        node for node in ast.parse(INIT_PATH.read_text()).body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_setup_entry"
+    )
+    runtime = next(
+        node.value for node in ast.walk(setup)
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Dict)
+        and any(
+            isinstance(key, ast.Constant) and key.value == "solplanet_coordinator"
+            for key in node.value.keys
+        )
+    )
+    runtime_fields = {
+        key.value: value for key, value in zip(runtime.keys, runtime.values)
+        if isinstance(key, ast.Constant)
+    }
+    assert isinstance(runtime_fields["is_solplanet"], ast.Name)
+    assert runtime_fields["is_solplanet"].id == "is_solplanet"
+    assert isinstance(runtime_fields["solplanet_coordinator"], ast.Name)
+    assert runtime_fields["solplanet_coordinator"].id == "solplanet_coordinator"
+
+    sensor_setup = next(
+        node for node in ast.parse(SENSOR_PATH.read_text()).body
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "async_setup_entry"
+    )
+    selection = next(
+        node for node in sensor_setup.body
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and node.test.id == "native_amber"
+        and any(
+            isinstance(child, ast.Name) and child.id == "solplanet_coordinator"
+            for child in ast.walk(node)
+        )
+    )
+    solplanet = object()
+    namespace = {
+        "domain_data": {"is_solplanet": True, "solplanet_coordinator": solplanet},
+        "solplanet_coordinator": solplanet,
+        "tesla_coordinator": None,
+        "native_amber": None,
+    }
+    for node in ast.walk(selection):
+        if isinstance(node, ast.Name) and node.id.startswith("is_"):
+            namespace[node.id] = node.id == "is_solplanet"
+    exec(compile(ast.Module(body=[selection], type_ignores=[]), str(SENSOR_PATH), "exec"), namespace)
+    assert namespace["energy_coordinator"] is solplanet
 
 
 def test_legacy_solplanet_entry_is_detected_without_battery_system():

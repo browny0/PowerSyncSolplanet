@@ -27003,7 +27003,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     # Tesla AEMO Spike Manager (tariff-based) — only for Tesla
-    if has_tesla_site and not is_amber_smartshift and not is_sigenergy and not is_sungrow and not is_foxess and not is_goodwe and not is_alphaess and not is_esy_sunhome and not is_solax and not is_saj_h2 and not is_fronius_reserva and not is_neovolt and not is_solaredge and not is_anker_solix and (
+    if has_tesla_site and not is_amber_smartshift and not is_sigenergy and not is_sungrow and not is_foxess and not is_goodwe and not is_alphaess and not is_esy_sunhome and not is_solax and not is_saj_h2 and not is_fronius_reserva and not is_neovolt and not is_solplanet and not is_solaredge and not is_anker_solix and (
         (aemo_spike_enabled and not ml_optimization_enabled)
         or await _aemo_spike_restore_required(hass, entry)
     ):
@@ -27040,7 +27040,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await aemo_spike_manager.restore_or_exit()
 
     # Generic AEMO Spike Manager (service-call-based) for non-Tesla systems
-    if aemo_spike_enabled and not ml_optimization_enabled and (is_sigenergy or is_sungrow or is_foxess or is_esy_sunhome or is_solax or is_saj_h2 or is_fronius_reserva or is_neovolt or is_solaredge or is_goodwe or is_alphaess):
+    if aemo_spike_enabled and not ml_optimization_enabled and (is_sigenergy or is_sungrow or is_foxess or is_esy_sunhome or is_solax or is_saj_h2 or is_fronius_reserva or is_neovolt or is_solplanet or is_solaredge or is_goodwe or is_alphaess):
         aemo_region = entry.options.get(
             CONF_AEMO_REGION,
             entry.data.get(CONF_AEMO_REGION)
@@ -27058,6 +27058,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 "saj_h2" if is_saj_h2 else
                 "fronius_reserva" if is_fronius_reserva else
                 "neovolt" if is_neovolt else
+                "solplanet" if is_solplanet else
                 "solaredge" if is_solaredge else
                 "esy_sunhome" if is_esy_sunhome else
                 "goodwe" if is_goodwe else
@@ -27761,6 +27762,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "is_saj_h2": is_saj_h2,  # Track if SAJ H2 battery system
         "is_fronius_reserva": is_fronius_reserva,  # Track if Fronius GEN24 storage battery system
         "is_neovolt": is_neovolt,  # Track if Neovolt battery system
+        "is_solplanet": is_solplanet,  # Track if Solplanet battery system
         "is_solaredge": is_solaredge,  # Track if SolarEdge battery/curtailment system
         "is_anker_solix": is_anker_solix,  # Track if Anker Solix battery system
         "is_custom_battery": is_custom_battery,  # Track custom external-controller telemetry
