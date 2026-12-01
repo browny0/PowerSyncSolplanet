@@ -12157,6 +12157,7 @@ class SolplanetEnergyCoordinator(
         self._energy_acc = EnergyAccumulator(hass, "solplanet", entry_id)
         self._validated = False
         self._export_request: tuple[int, float] | None = None
+        self._control_lock = asyncio.Lock()
 
         super().__init__(
             hass,
@@ -12231,24 +12232,28 @@ class SolplanetEnergyCoordinator(
         return data
 
     async def force_charge(self, duration_minutes: int, power_w: int) -> bool:
-        if not self._native_control_allowed("Solplanet force_charge"):
-            return False
-        return await self._controller.force_charge(duration_minutes, power_w)
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet force_charge"):
+                return False
+            self._export_request = None
+            return await self._controller.force_charge(duration_minutes, power_w)
 
     async def force_discharge(self, duration_minutes: int, power_w: int) -> bool:
-        if not self._native_control_allowed("Solplanet force_discharge"):
-            return False
-        result = await self._controller.force_discharge(
-            duration_minutes,
-            power_w,
-            solar_forecast_kw=self._current_solar_forecast_kw(),
-        )
-        if result:
-            self._export_request = (
-                int(power_w),
-                time.monotonic() + duration_minutes * 60,
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet force_discharge"):
+                return False
+            self._export_request = None
+            result = await self._controller.force_discharge(
+                duration_minutes,
+                power_w,
+                solar_forecast_kw=self._current_solar_forecast_kw(),
             )
-        return result
+            if result:
+                self._export_request = (
+                    int(power_w),
+                    time.monotonic() + duration_minutes * 60,
+                )
+            return result
 
     async def _refresh_export_for_forecast(self) -> None:
         """Re-cap an active export as the PV forecast changes."""
@@ -12256,13 +12261,55 @@ class SolplanetEnergyCoordinator(
         if request is None:
             return
         power_w, deadline = request
-        remaining_min = int((deadline - time.monotonic()) // 60)
-        if remaining_min < 1:
-            self._export_request = None
+        if time.monotonic() >= deadline:
             return
+        forecast = self._current_solar_forecast_kw()
+        if (
+            isinstance(forecast, bool)
+            or not isinstance(forecast, (int, float))
+            or not math.isfinite(forecast)
+            or forecast < 0
+        ):
+            return
+        target_w = self._controller.discharge_power_limit_w(
+            power_w, solar_forecast_kw=forecast,
+        )
+        if not self._controller.forecast_limited_discharge_power_changed(target_w):
+            return
+
+        runtime = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
+        guard = runtime.get("network_export_guard")
+
+        async def write(guarded_w: float) -> bool:
+            async with self._control_lock:
+                if (
+                    self._export_request is not request
+                    or time.monotonic() >= deadline
+                    or not self._native_control_allowed("Solplanet discharge refresh")
+                ):
+                    return False
+
+                async def apply(authorized_w: float) -> bool:
+                    if not self._controller.forecast_limited_discharge_power_changed(authorized_w):
+                        return True
+                    return await self._controller.update_discharge_power(authorized_w)
+
+                # The guard may have changed while waiting for the control lock.
+                # Do not invoke its stop callback while holding that lock.
+                if guard is not None:
+                    return await guard.async_guard_write(
+                        guarded_w, apply, stop_on_fault=False,
+                    )
+                return await apply(guarded_w)
+
         try:
-            if self.forecast_limited_discharge_power_changed(power_w):
-                await self.force_discharge(remaining_min, power_w)
+            success = (
+                await guard.async_guard_write(target_w, write)
+                if guard is not None
+                else await write(target_w)
+            )
+            if not success:
+                _LOGGER.warning("Solplanet export forecast refresh was not applied")
         except Exception as exc:
             _LOGGER.warning("Solplanet export forecast refresh failed: %s", exc)
 
@@ -12288,37 +12335,42 @@ class SolplanetEnergyCoordinator(
         )
 
     async def restore_normal(self) -> bool:
-        if not self._native_control_allowed("Solplanet restore_normal"):
-            return False
-        self._export_request = None
-        domain_data = self.hass.data.get(DOMAIN, {})
-        runtime = (
-            domain_data.get(self._entry_id, {})
-            if isinstance(domain_data, dict)
-            else {}
-        )
-        force_state = (
-            runtime.get("force_mode_state")
-            if isinstance(runtime, dict)
-            else None
-        )
-        clear_owned_schedule = (
-            isinstance(force_state, dict)
-            and force_state.get("mode") in {"charge", "discharge"}
-        )
-        return await self._controller.restore_normal(
-            clear_owned_schedule=clear_owned_schedule
-        )
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet restore_normal"):
+                return False
+            self._export_request = None
+            domain_data = self.hass.data.get(DOMAIN, {})
+            runtime = (
+                domain_data.get(self._entry_id, {})
+                if isinstance(domain_data, dict)
+                else {}
+            )
+            force_state = (
+                runtime.get("force_mode_state")
+                if isinstance(runtime, dict)
+                else None
+            )
+            clear_owned_schedule = (
+                isinstance(force_state, dict)
+                and force_state.get("mode") in {"charge", "discharge"}
+            )
+            return await self._controller.restore_normal(
+                clear_owned_schedule=clear_owned_schedule
+            )
 
     async def set_backup_mode(self) -> bool:
-        if not self._native_control_allowed("Solplanet set_backup_mode"):
-            return False
-        return await self._controller.set_backup_mode()
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet set_backup_mode"):
+                return False
+            self._export_request = None
+            return await self._controller.set_backup_mode()
 
     async def restore_work_mode_from_idle(self) -> bool:
-        if not self._native_control_allowed("Solplanet restore_work_mode_from_idle"):
-            return False
-        return await self._controller.restore_work_mode_from_idle()
+        async with self._control_lock:
+            if not self._native_control_allowed("Solplanet restore_work_mode_from_idle"):
+                return False
+            self._export_request = None
+            return await self._controller.restore_work_mode_from_idle()
 
     async def set_backup_reserve(self, percent: int) -> bool:
         if not self._native_control_allowed("Solplanet set_backup_reserve"):

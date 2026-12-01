@@ -76,7 +76,7 @@ def _run(coordinator, action):
     asyncio.run(coordinator._execute_optimizer_action(action))
 
 
-def test_solplanet_export_refresh_tracks_forecast_through_energy_coordinator(
+def test_solplanet_forecast_changes_do_not_replace_optimizer_schedule(
     opt_module, clock,
 ):
     class SolplanetEnergy:
@@ -116,18 +116,9 @@ def test_solplanet_export_refresh_tracks_forecast_through_energy_coordinator(
 
     energy.forecast_kw = 2.0
     _run(coordinator, actions[0])
-    assert len(battery.force_discharge_calls) == 1
-    assert battery.force_discharge_calls[-1][1:3] == (10000, True)
-    assert energy.last_power_w == 8000
-
-    energy.forecast_kw = 2.05
-    _run(coordinator, actions[0])
-    assert len(battery.force_discharge_calls) == 1
-
     energy.forecast_kw = 5.0
     _run(coordinator, actions[0])
-    assert len(battery.force_discharge_calls) == 2
-    assert energy.last_power_w == 5000
+    assert battery.force_discharge_calls == []
 
 
 @pytest.mark.parametrize("active", [False, True])

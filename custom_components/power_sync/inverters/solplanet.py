@@ -267,6 +267,34 @@ class SolplanetBatteryController:
                     )
         return discharge_limit_w
 
+    async def update_discharge_power(self, power_w: float) -> bool:
+        """Update the active discharge limit without changing its schedule slots."""
+        await self._ensure_entities()
+        if (
+            self._last_discharge_power_w is None
+            or self._active_schedule_slot is None
+            or self._active_schedule_slot.get("mode") != "discharge"
+            or self._current_mode() != _MODE_CUSTOM
+        ):
+            _LOGGER.warning("Solplanet discharge power update has no active custom discharge schedule")
+            return False
+        limit_w = self.discharge_power_limit_w(power_w)
+        try:
+            await self.hass.services.async_call(
+                "number",
+                "set_value",
+                {
+                    "entity_id": self._entity_map["schedule_output_power"],
+                    "value": limit_w,
+                },
+                blocking=True,
+            )
+        except Exception:
+            _LOGGER.exception("Solplanet discharge power update failed")
+            return False
+        self._last_discharge_power_w = limit_w
+        return True
+
     def forecast_limited_discharge_power_changed(
         self,
         power_w: float,

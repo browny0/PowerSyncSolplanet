@@ -54,14 +54,16 @@ provider-neutral optimizer data, so it works with any supported forecast
 provider. A fresh forecast means the latest optimizer result is no older than
 two optimization intervals; without one, the requested discharge is retained.
 The cap has no additional safety margin. During optimizer-managed discharge,
-PowerSync checks the forecast-derived limit on each optimizer cycle and
-rewrites the Solplanet schedule only when the effective limit changes by more
-than 100 W. The updated command still passes through export safety checks.
-Manually requested exports are re-checked too: the Solplanet coordinator
-remembers the requested power and end time, and on each 30-second refresh
-re-sends the export for the remaining time if the forecast-derived limit has
-moved by more than 100 W. A failed write is retried on the next refresh, and
-stopping or restoring the battery ends the tracking.
+PowerSync checks the forecast-derived limit during an active export. The
+Solplanet coordinator remembers the requested power and end time, and on each
+30-second refresh adjusts the schedule output-power number when the effective
+limit changes by more than 100 W. The adjustment passes through the network
+export guard and leaves the schedule slots unchanged. The Solplanet integration
+still reads and writes the full schedule payload internally. If the forecast
+becomes unavailable, the last limit is retained. A failed write is retried on
+the next refresh, and stopping or replacing the export ends the tracking.
+Optimizer hardware-window extensions can still replace the schedule when a new
+duration is required.
 This follows forecast updates, not changes in live measured solar alone.
 
 PowerSync requires the integration's **Replace Schedule Day** and

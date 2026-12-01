@@ -449,7 +449,7 @@ def test_forecast_power_change_requests_schedule_refresh_only_when_limit_changes
     ) is True
 
 
-def test_forecast_refresh_rewrites_schedule_and_retries_failed_update(monkeypatch):
+def test_forecast_refresh_updates_power_without_replacing_schedule_and_retries(monkeypatch):
     hass = _FakeHass()
     controller = _controller(hass, inverter_ac_limit_kw=10)
 
@@ -464,13 +464,13 @@ def test_forecast_refresh_rewrites_schedule_and_retries_failed_update(monkeypatc
     original_call = hass.services.async_call
 
     async def failed_call(domain, service, data, blocking=True):
-        if domain == "solplanet" and service == "replace_schedule_day":
-            raise RuntimeError("schedule write failed")
+        if domain == "number" and service == "set_value":
+            raise RuntimeError("power write failed")
         return await original_call(domain, service, data, blocking=blocking)
 
     monkeypatch.setattr(hass.services, "async_call", failed_call)
     assert not asyncio.run(
-        controller.force_discharge(60, 10000, solar_forecast_kw=2)
+        controller.update_discharge_power(8000)
     )
     assert controller.forecast_limited_discharge_power_changed(
         10000, solar_forecast_kw=2,
@@ -478,16 +478,34 @@ def test_forecast_refresh_rewrites_schedule_and_retries_failed_update(monkeypatc
 
     monkeypatch.setattr(hass.services, "async_call", original_call)
     assert asyncio.run(
-        controller.force_discharge(60, 10000, solar_forecast_kw=2)
+        controller.update_discharge_power(8000)
     )
     schedule_writes = [
         data for domain, service, data in hass.services.calls
         if domain == "solplanet" and service == "replace_schedule_day"
     ]
-    assert [write["pout"] for write in schedule_writes] == [6000, 8000]
+    assert [write["pout"] for write in schedule_writes] == [6000]
+    assert hass.services.calls[-1] == (
+        "number", "set_value",
+        {"entity_id": "number.battery_eq1_schedule_output_power", "value": 8000},
+    )
     assert not controller.forecast_limited_discharge_power_changed(
         10000, solar_forecast_kw=2,
     )
+
+
+def test_power_update_rejects_non_discharge_mode_and_caps_power():
+    hass = _FakeHass()
+    controller = _controller(hass)
+    assert not asyncio.run(controller.update_discharge_power(1000))
+    assert hass.services.calls == []
+    assert asyncio.run(controller.force_discharge(60, 8000, solar_forecast_kw=4))
+    hass.states.set("select.battery_eq1_work_mode", "Self-consumption mode")
+    assert not asyncio.run(controller.update_discharge_power(9000))
+    assert len(hass.services.calls) == 2
+    hass.states.set("select.battery_eq1_work_mode", "Custom mode")
+    assert asyncio.run(controller.update_discharge_power(12000))
+    assert hass.services.calls[-1][2]["value"] == 10000
 
 
 def test_temporary_slot_replaces_an_overlapping_existing_schedule():
@@ -557,13 +575,10 @@ def test_clear_schedule_action_is_required():
         raise AssertionError("Expected missing Clear Schedule action to fail")
 
 
-def test_coordinator_refreshes_active_export_when_forecast_changes():
+def _solplanet_coordinator_methods():
     import ast
-    import asyncio
     import logging
     import time
-    from pathlib import Path
-    from types import SimpleNamespace
 
     source = Path("custom_components/power_sync/coordinator.py").read_text()
     cls = next(
@@ -571,32 +586,145 @@ def test_coordinator_refreshes_active_export_when_forecast_changes():
         for n in ast.parse(source).body
         if isinstance(n, ast.ClassDef) and n.name == "SolplanetEnergyCoordinator"
     )
-    names = {"force_discharge", "_refresh_export_for_forecast"}
+    names = {"force_discharge", "force_charge", "restore_normal", "_refresh_export_for_forecast"}
     funcs = [n for n in cls.body if getattr(n, "name", None) in names]
-    ns = {"time": time, "_LOGGER": logging.getLogger("t")}
+    import math
+    ns = {"time": time, "math": math, "_LOGGER": logging.getLogger("t"), "DOMAIN": "power_sync"}
     exec(compile(ast.Module(body=funcs, type_ignores=[]), "c", "exec"), ns)
+    return ns
 
-    calls = []
-
-    class Controller:
-        async def force_discharge(self, minutes, power, solar_forecast_kw=None):
-            calls.append((minutes, power))
-            return True
-
+def test_coordinator_refreshes_active_export_when_forecast_changes():
+    import time
+    ns = _solplanet_coordinator_methods()
+    hass = _FakeHass()
+    hass.data = {"power_sync": {"entry": {}}}
+    controller = _controller(hass)
+    forecast = [4.0]
     fake = SimpleNamespace(
-        _controller=Controller(),
+        hass=hass,
+        _entry_id="entry",
+        _controller=controller,
+        _control_lock=asyncio.Lock(),
         _export_request=None,
         _native_control_allowed=lambda _n: True,
-        _current_solar_forecast_kw=lambda: None,
-        forecast_limited_discharge_power_changed=lambda _p: True,
+        _current_solar_forecast_kw=lambda: forecast[0],
     )
-    fake.force_discharge = lambda m, p: ns["force_discharge"](fake, m, p)
 
-    asyncio.run(ns["force_discharge"](fake, 60, 5000))
-    asyncio.run(ns["_refresh_export_for_forecast"](fake))
-    assert calls[0] == (60, 5000)
-    assert calls[1][1] == 5000 and 58 <= calls[1][0] <= 60
+    async def exercise():
+        assert await ns["force_discharge"](fake, 60, 10000)
+        request = fake._export_request
+        assert hass.services.calls[0][2]["pout"] == 6000
+        forecast[0] = 2.0
+        await ns["_refresh_export_for_forecast"](fake)
+        assert fake._export_request is request
+        assert hass.services.calls[-1][2]["value"] == 8000
+        assert len(hass.services.calls) == 3
+        await ns["_refresh_export_for_forecast"](fake)
+        assert len(hass.services.calls) == 3
+        forecast[0] = None
+        await ns["_refresh_export_for_forecast"](fake)
+        assert len(hass.services.calls) == 3
+        forecast[0] = float("nan")
+        await ns["_refresh_export_for_forecast"](fake)
+        assert len(hass.services.calls) == 3
+        fake._export_request = (10000, time.monotonic() - 1)
+        forecast[0] = 1.0
+        await ns["_refresh_export_for_forecast"](fake)
+        assert len(hass.services.calls) == 3
+    asyncio.run(exercise())
 
-    fake._export_request = (5000, time.monotonic() - 1)
-    asyncio.run(ns["_refresh_export_for_forecast"](fake))
-    assert len(calls) == 2 and fake._export_request is None
+
+def test_coordinator_refresh_obeys_guard_and_does_not_revive_replaced_export():
+    ns = _solplanet_coordinator_methods()
+    hass = _FakeHass()
+    controller = _controller(hass)
+    forecast = [4.0]
+    fake = SimpleNamespace(
+        hass=hass,
+        _entry_id="entry",
+        _controller=controller,
+        _control_lock=asyncio.Lock(),
+        _export_request=None,
+        _native_control_allowed=lambda _n: True,
+        _current_solar_forecast_kw=lambda: forecast[0],
+    )
+
+    class Guard:
+        mode = "clamp"
+
+        async def async_guard_write(self, requested, writer, **kwargs):
+            assert requested in (7000, 8000)
+            if self.mode == "deny":
+                return False
+            if self.mode == "replace":
+                assert await ns["force_charge"](fake, 30, 2000)
+                return await writer(8000)
+            return await writer(7000)
+
+    guard = Guard()
+    hass.data = {"power_sync": {"entry": {"network_export_guard": guard}}}
+
+    async def exercise():
+        assert await ns["force_discharge"](fake, 60, 10000)
+        forecast[0] = 2.0
+        guard.mode = "deny"
+        await ns["_refresh_export_for_forecast"](fake)
+        assert len(hass.services.calls) == 2
+        fake._native_control_allowed = lambda _n: False
+        guard.mode = "clamp"
+        await ns["_refresh_export_for_forecast"](fake)
+        assert len(hass.services.calls) == 2
+        fake._native_control_allowed = lambda _n: True
+        guard.mode = "clamp"
+        await ns["_refresh_export_for_forecast"](fake)
+        assert hass.services.calls[-1][2]["value"] == 7000
+        count = len(hass.services.calls)
+        await ns["_refresh_export_for_forecast"](fake)
+        assert len(hass.services.calls) == count
+        guard.mode = "replace"
+        await ns["_refresh_export_for_forecast"](fake)
+        assert fake._export_request is None
+        assert hass.services.calls[-2][0:2] == ("solplanet", "replace_schedule_day")
+        assert hass.services.calls[-2][2]["slots"][0]["mode"] == "charge"
+        assert hass.services.calls[-1][0:2] == ("select", "select_option")
+    asyncio.run(exercise())
+
+
+def test_coordinator_rechecks_guard_after_waiting_for_control_lock():
+    ns = _solplanet_coordinator_methods()
+    hass = _FakeHass()
+    controller = _controller(hass)
+    forecast = [4.0]
+    fake = SimpleNamespace(
+        hass=hass,
+        _entry_id="entry",
+        _controller=controller,
+        _control_lock=asyncio.Lock(),
+        _export_request=None,
+        _native_control_allowed=lambda _n: True,
+        _current_solar_forecast_kw=lambda: forecast[0],
+    )
+
+    class Guard:
+        calls = 0
+
+        async def async_guard_write(self, requested, writer, **kwargs):
+            self.calls += 1
+            if self.calls == 2:
+                assert kwargs["stop_on_fault"] is False
+                return False
+            return await writer(requested)
+
+    guard = Guard()
+    hass.data = {"power_sync": {"entry": {"network_export_guard": guard}}}
+
+    async def exercise():
+        assert await ns["force_discharge"](fake, 60, 10000)
+        forecast[0] = 2.0
+        await ns["_refresh_export_for_forecast"](fake)
+        assert guard.calls == 2
+        assert len(hass.services.calls) == 2
+        assert controller.forecast_limited_discharge_power_changed(
+            10000, solar_forecast_kw=2.0,
+        )
+    asyncio.run(exercise())
