@@ -3999,6 +3999,8 @@ async def _wait_for_ble_command_readback(
     stock_token: Any = None,
     confirmation_deadline: float | None = None,
     idle_power_proof: bool = False,
+    rate_before: float | None = None,
+    on_clamped: Optional[Callable[[float], None]] = None,
 ) -> bool:
     """Acquire readback without repeating a write or extending its authority.
 
@@ -4017,6 +4019,14 @@ async def _wait_for_ble_command_readback(
         if charge_binding_prefix and charge_binding_target else None
     )
     refresh_index = 0
+    # The car may clamp a rate write (live 2026-12-01: a 1 A write first read
+    # back 5 A and reached 1 A only after the deadline). A fresh pinned native
+    # limit that moved from its pre-command value toward the target shows the
+    # write landed; accept it at the deadline rather than recording the
+    # command as unconfirmed. ``rate_before`` is read before the write.
+    native_before = (rate_before if type(rate_before) in (int, float)
+                     and math.isfinite(rate_before) else None)
+    clamped_value = None
 
     async def scope_current():
         return await _tesla_ble_scope_current(
@@ -4111,6 +4121,14 @@ async def _wait_for_ble_command_readback(
                     if (math.isfinite(float(native.state))
                             and abs(float(native.state) - expected) < 0.1):
                         return True
+                    value = float(native.state)
+                    # The latest pinned sample decides; a later contradicting
+                    # reading clears an earlier clamp candidate.
+                    clamped_value = value if (
+                        native_before is not None and math.isfinite(value)
+                        and abs(value - native_before) >= 0.1
+                        and min(native_before, expected) - 0.1 <= value
+                        <= max(native_before, expected) + 0.1) else None
                 except (TypeError, ValueError):
                     pass
         remaining = deadline - loop.time()
@@ -4141,6 +4159,14 @@ async def _wait_for_ble_command_readback(
             continue
         await asyncio.sleep(min(1, remaining))
 
+    if clamped_value is not None:
+        _LOGGER.info(
+            "Tesla BLE rate write received: the car reports %s A (requested %s A, was %s A)",
+            clamped_value, expected, native_before,
+        )
+        if on_clamped is not None:
+            on_clamped(clamped_value)
+        return True
     _LOGGER.warning("Tesla BLE command not confirmed by fresh vehicle readback from %s", entity_ids)
     return False
 
@@ -5862,6 +5888,11 @@ async def _set_ev_charging_amps_ble(
             return False
         if not _tesla_ble_effect_bound_allows_submission("rate", capped_amps):
             return False
+        before_limit = hass.states.get(f"sensor.{ble_prefix}_current_limit")
+        try:
+            rate_before = float(before_limit.state) if before_limit is not None else None
+        except (TypeError, ValueError):
+            rate_before = None
         command_started_at = datetime.now(dt_timezone.utc)
         confirmation_deadline = (asyncio.get_running_loop().time()
                                  + _TESLA_BLE_COMMAND_CONFIRMATION_SECONDS)
@@ -5892,6 +5923,11 @@ async def _set_ev_charging_amps_ble(
             expected_identity=expected_identity,
             stock_token=stock_token,
             confirmation_deadline=confirmation_deadline,
+            rate_before=rate_before,
+            # The controller keeps the rate the car actually applied, so an
+            # unmet target is resent rather than assumed.
+            on_clamped=(None if params is None else lambda value: params.__setitem__(
+                "_tesla_ble_applied_amps", int(round(value)))),
         )
         return True if confirmed else None
     except Exception as e:
@@ -11584,6 +11620,58 @@ async def _action_start_ev_charging(
     return True
 
 
+# "No Power" is not here: charging can still be enabled and resume when the
+# charger's power returns, so that Stop must still be sent.
+_BLE_STOP_SKIP_STATES = frozenset({"stopped", "complete", "disconnected"})
+_BLE_STOP_SKIP_MAX_AGE_SECONDS = 60
+_BLE_STOP_SKIP_SETTLE_SECONDS = 5
+
+
+def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | None:
+    """Return the car's state when its bridge freshly reads it stopped.
+
+    The charging state and a 0 kW power packet must both come from the car's
+    own bridge, be under a minute old and be newer than PowerSync's last
+    command to the car (plus settling), so a just-sent Start is never masked.
+    """
+    if not prefix:
+        return None
+    from ..tesla_ble import (
+        get_tesla_ble_charge_power_state, get_tesla_ble_charging_state,
+        get_tesla_ble_native_sample_time, tesla_ble_states_share_bridge,
+    )
+    from .ev_ownership import _ownership_loadpoint_id, get_ev_last_commands
+
+    charging = get_tesla_ble_charging_state(hass, prefix)
+    power = get_tesla_ble_charge_power_state(hass, prefix)
+    if charging is None or power is None or not tesla_ble_states_share_bridge(hass, prefix, charging, power):
+        return None
+    state = str(charging.state or "").strip().lower().replace(" ", "").replace("_", "")
+    if state not in _BLE_STOP_SKIP_STATES:
+        return None
+    try:
+        if float(power.state) != 0:
+            return None
+    except (TypeError, ValueError):
+        return None
+    now = datetime.now(dt_timezone.utc)
+    sampled = [get_tesla_ble_native_sample_time(hass, item) for item in (charging, power)]
+    if any(at is None or (now - at).total_seconds() > _BLE_STOP_SKIP_MAX_AGE_SECONDS for at in sampled):
+        return None
+    last = get_ev_last_commands(hass, config_entry).get(
+        _ownership_loadpoint_id(hass, config_entry, vehicle_id)) or {}
+    if last.get("at"):
+        try:
+            commanded = datetime.fromisoformat(str(last["at"]).replace("Z", "+00:00"))
+            if commanded.tzinfo is None:
+                commanded = commanded.replace(tzinfo=dt_timezone.utc)
+        except (TypeError, ValueError):
+            return None
+        if any(at <= commanded + timedelta(seconds=_BLE_STOP_SKIP_SETTLE_SECONDS) for at in sampled):
+            return None
+    return state
+
+
 @guard_ev_control
 async def _action_stop_ev_charging(
     hass: HomeAssistant,
@@ -11693,6 +11781,18 @@ async def _action_stop_ev_charging(
         or params.get("manual_stop")
         or params.get("quick_control")
     )
+    if (not force_tesla_stop_request and not user_initiated
+            and not params.get("stop_untracked") and params.get("_ev_cleanup_only") is not True):
+        # Live 2026-12-01: Stops sent to an already stopped car came back
+        # unconfirmed and held its commands. Nothing to stop: done.
+        idle_state = _ble_reads_not_charging(
+            hass, config_entry, ble_prefix, vehicle_vin or params.get("vehicle_id"))
+        if idle_state:
+            _LOGGER.info(
+                "Tesla stop not sent for %s: its BLE bridge freshly reads %s at 0 kW",
+                vehicle_vin or params.get("vehicle_id"), idle_state,
+            )
+            return True
     route = await _tesla_transport_route(hass, config_entry, params, "stop")
     cleanup_authority = _tesla_transport_authority(
         hass, config_entry, params, cleanup=True, operation="stop"
@@ -12094,6 +12194,7 @@ async def _action_set_ev_charging_amps(
 
     # Tesla charger: existing logic below
     params.pop("_tesla_entity_range_fallback_amps", None)
+    params.pop("_tesla_ble_applied_amps", None)
     ev_config = _get_ev_config(config_entry)
     ev_provider = ev_config["ev_provider"]
     vehicle_vin = params.get("vehicle_vin")
@@ -12439,6 +12540,13 @@ _ACTIVE_EV_POWER_EPSILON_KW = 0.05
 _BATTERY_FLOOR_STOP_RETRY_SECONDS = 30
 _NO_GRID_BATTERY_RETRY_SECONDS = 300
 _NO_GRID_BATTERY_RETRY_MARGIN_PCT = 2.0
+# A Tesla integration accepts a charge-current write without confirming that
+# the car applied it. Readback is compared only after the car and cloud have
+# had time to report, and only when the mismatch persists while it charges.
+_TESLA_RATE_READBACK_SETTLE_SECONDS = 60
+_TESLA_RATE_READBACK_CONFIRM_SECONDS = 60
+_TESLA_RATE_READBACK_RETRY_SECONDS = 300
+_TESLA_RATE_READBACK_MAX_RETRY_SECONDS = 1800
 
 # Lock to prevent duplicate dynamic EV charging sessions from concurrent triggers
 _start_dynamic_lock = asyncio.Lock()
@@ -13662,74 +13770,162 @@ def get_price_recommendation(
     }
 
 
+# A car below this current mostly feeds its own overhead, so a split that
+# leaves a car under it is not worth making.
+_SPLIT_MIN_USEFUL_AMPS = 6
+# Whether each entry is currently splitting surplus between cars. Splitting
+# again after a single-car period needs 10% more than the cars' minimums, so a
+# surplus near the threshold does not flip allocation every cycle.
+_surplus_split_active: Dict[str, bool] = {}
+_SPLIT_RESUME_MARGIN = 1.1
+_EV_NO_POWER_STATES = frozenset({"nopower", "disconnected", "notpluggedin", "unplugged"})
+_EV_BRIDGE_STATE_MAX_AGE_SECONDS = 600
+
+
+def _ev_can_take_power(hass, config_entry, vehicle_id: str, params: dict, charging_state) -> bool:
+    """Whether a Tesla can draw power now: plugged in, powered and commandable.
+
+    A fresh reading from the car's own BLE bridge wins over the HA charging
+    state, which can stay at an old "No Power" while the car sleeps.
+    """
+    def norm(value):
+        return str(value or "").strip().lower().replace(" ", "").replace("_", "")
+
+    vin = _dynamic_ev_vehicle_vin(vehicle_id, params)
+    observed = charging_state
+    if vin:
+        try:
+            from ..tesla_ble import get_tesla_ble_charging_state, get_tesla_ble_native_sample_time
+
+            prefix = _resolve_ble_prefix_for_vehicle(hass, config_entry, vin)
+            bridge = get_tesla_ble_charging_state(hass, prefix) if prefix else None
+            sampled = get_tesla_ble_native_sample_time(hass, bridge) if bridge is not None else None
+            if (sampled is not None
+                    and (datetime.now(dt_timezone.utc) - sampled).total_seconds()
+                    <= _EV_BRIDGE_STATE_MAX_AGE_SECONDS):
+                observed = bridge.state
+        except Exception as err:  # mapping is optional; the HA state still applies
+            _LOGGER.debug("Solar split: bridge state unavailable for %s: %s", vehicle_id, err)
+    if norm(observed) in _EV_NO_POWER_STATES:
+        return False
+    if not vin:
+        return True
+    try:
+        from ..tesla_ev_recovery import get_vehicle_route
+
+        route = get_vehicle_route(hass, config_entry, vin, include_in_flight=False)
+        if isinstance(route, dict) and route.get("kind") == "blocked":
+            return False
+    except Exception as err:
+        _LOGGER.debug("Solar split: route unavailable for %s: %s", vehicle_id, err)
+    return True
+
+
 def _distribute_surplus(entry_id: str, vehicle_id: str, total_surplus_kw: float, strategy: str) -> float:
     """
-    Distribute available surplus between multiple vehicles based on strategy.
+    Distribute available surplus between the cars that can take power.
 
-    Args:
-        entry_id: Config entry ID
-        vehicle_id: The vehicle requesting its allocation
-        total_surplus_kw: Total available surplus in kW
-        strategy: Distribution strategy (even, priority_first, priority_only)
+    Strategies: even, priority_first, priority_only. When the surplus cannot
+    give every car at least a useful charge, it goes to cars in priority order
+    instead of being split into trickles; a lower-priority car only gets the
+    remainder when that meets its minimum.
 
     Returns:
         Allocated surplus for this vehicle in kW
     """
     vehicles = _dynamic_ev_state.get(entry_id, {})
+    my_vehicle = vehicles.get(vehicle_id, {})
+    if my_vehicle.get("can_take_power") is False:
+        _LOGGER.debug(f"Distribute surplus: {vehicle_id[:8]}... cannot take power; gets 0kW")
+        return 0.0
     active_vehicles = [
         (vid, v) for vid, v in vehicles.items()
-        if v.get("active") and not v.get("paused")
+        if v.get("active") and not v.get("paused") and v.get("can_take_power") is not False
     ]
+    # A car left out of the split (e.g. its route is blocked) may still be
+    # drawing; the surplus counts that draw as reusable, so keep it reserved.
+    reserved_kw = sum(
+        max(0.0, float(v.get("split_draw_kw") or 0.0))
+        for vid, v in vehicles.items()
+        if v.get("active") and not v.get("paused") and v.get("can_take_power") is False
+    )
+    total_surplus_kw = max(0.0, total_surplus_kw - reserved_kw)
 
     if len(active_vehicles) <= 1:
+        _surplus_split_active.pop(entry_id, None)
         _LOGGER.debug(f"Distribute surplus: single vehicle {vehicle_id[:8]}... gets all {total_surplus_kw:.2f}kW")
         return total_surplus_kw
 
-    # Get current vehicle info
-    my_vehicle = vehicles.get(vehicle_id, {})
-    my_priority = my_vehicle.get("priority", 1)
-    my_params = my_vehicle.get("params", {})
+    def kw(v, amps):
+        p = v.get("params", {})
+        return amps * p.get("voltage", 240) * p.get("phases", 1) / 1000
 
-    vehicle_names = [(vid[:8], v.get("priority", 1)) for vid, v in active_vehicles]
-    _LOGGER.debug(f"Distribute surplus: {len(active_vehicles)} vehicles active: {vehicle_names}, strategy={strategy}")
+    def min_kw(v):
+        return kw(v, max(_effective_min_charge_amps(v.get("params", {})), _SPLIT_MIN_USEFUL_AMPS))
 
-    allocated = 0.0
+    def max_kw(v):
+        return kw(v, _effective_max_charge_amps(v.get("params", {})))
 
-    if strategy == "even":
-        # Split evenly between all active vehicles
-        allocated = total_surplus_kw / len(active_vehicles)
-
-    elif strategy == "priority_first":
-        # Highest priority (lowest number) gets first allocation up to max
-        # Sort by priority (1 = highest priority)
-        sorted_vehicles = sorted(active_vehicles, key=lambda x: x[1].get("priority", 1))
-
-        if my_priority == 1:
-            # Primary vehicle gets first allocation up to max
-            max_kw = (my_params.get("max_charge_amps", 32) * my_params.get("voltage", 240)) / 1000
-            allocated = min(total_surplus_kw, max_kw)
-        else:
-            # Secondary vehicles get the remainder
-            remaining = total_surplus_kw
-            for vid, v in sorted_vehicles:
-                if v.get("priority", 1) < my_priority:
-                    v_params = v.get("params", {})
-                    v_max_kw = (v_params.get("max_charge_amps", 32) * v_params.get("voltage", 240)) / 1000
-                    remaining = max(0, remaining - min(remaining, v_max_kw))
-            allocated = remaining
-
-    elif strategy == "priority_only":
-        # Only the highest priority vehicle gets surplus
-        if my_priority == 1:
-            allocated = total_surplus_kw
-        else:
-            allocated = 0
-
-    else:
-        allocated = total_surplus_kw
-
+    # Priority first; among equals the car already charging keeps it.
+    ordered = sorted(active_vehicles, key=lambda x: (
+        x[1].get("priority", 1), 0 if x[1].get("current_amps", 0) > 0 else 1, x[0]))
     _LOGGER.debug(
-        f"Distribute surplus: {vehicle_id[:8]}... (priority={my_priority}) "
+        f"Distribute surplus: {len(ordered)} vehicles active: "
+        f"{[(vid[:8], v.get('priority', 1)) for vid, v in ordered]}, strategy={strategy}"
+    )
+
+    def by_priority():
+        remaining, result = max(0.0, total_surplus_kw), {}
+        for index, (vid, v) in enumerate(ordered):
+            give = min(remaining, max_kw(v))
+            if index > 0 and give < min_kw(v):
+                give = 0.0
+            result[vid] = give
+            remaining -= give
+        # A car dropped to 0 keeps drawing until its stop delay ends; keep
+        # that draw out of the cars that still get surplus.
+        unfunded = sum(max(0.0, float(v.get("split_draw_kw") or 0.0))
+                       for vid, v in ordered if result[vid] <= 0)
+        for vid, _v in ordered:
+            if unfunded <= 0:
+                break
+            if result[vid] > 0:
+                taken = min(result[vid], unfunded)
+                result[vid] -= taken
+                unfunded -= taken
+        return result
+
+    if strategy == "priority_only":
+        allocations = {vid: (max(0.0, total_surplus_kw) if index == 0 else 0.0)
+                       for index, (vid, _v) in enumerate(ordered)}
+    elif strategy == "even":
+        need = sum(min_kw(v) for _vid, v in ordered)
+        threshold = need if _surplus_split_active.get(entry_id) else need * _SPLIT_RESUME_MARGIN
+        if total_surplus_kw >= threshold:
+            _surplus_split_active[entry_id] = True
+            # Even split; a car capped at its max passes the rest on.
+            remaining, pending, allocations = total_surplus_kw, list(ordered), {}
+            while pending:
+                share = remaining / len(pending)
+                capped = [(vid, v) for vid, v in pending if max_kw(v) <= share]
+                if not capped:
+                    allocations.update({vid: share for vid, _v in pending})
+                    break
+                for item in capped:
+                    allocations[item[0]] = max_kw(item[1])
+                    remaining -= max_kw(item[1])
+                    pending.remove(item)
+        else:
+            _surplus_split_active[entry_id] = False
+            allocations = by_priority()
+    elif strategy == "priority_first":
+        allocations = by_priority()
+    else:
+        allocations = {vehicle_id: total_surplus_kw}
+
+    allocated = allocations.get(vehicle_id, 0.0)
+    _LOGGER.debug(
+        f"Distribute surplus: {vehicle_id[:8]}... (priority={my_vehicle.get('priority', 1)}) "
         f"gets {allocated:.2f}kW of {total_surplus_kw:.2f}kW ({strategy})"
     )
     return allocated
@@ -14002,6 +14198,17 @@ def _refuse_rate(params: Any, reason: str, result: Optional[bool] = False) -> Op
     return result
 
 
+def _stamp_dynamic_rate_command(
+    config_entry: ConfigEntry | None, vehicle_id: str, result: Any
+) -> Any:
+    """Record that a rate was submitted, so readback waits for it to settle."""
+    if result is not False and config_entry is not None:
+        active_state = _dynamic_ev_state.get(config_entry.entry_id, {}).get(vehicle_id)
+        if isinstance(active_state, dict):
+            active_state["rate_command_at"] = time.time()
+    return result
+
+
 @guard_ev_control
 async def _set_vehicle_amps(
     hass: HomeAssistant,
@@ -14014,6 +14221,7 @@ async def _set_vehicle_amps(
     from .shared_generic_charger import start_allowed, stop_allowed
     params.pop("_tesla_native_submitted_amps", None)
     params.pop("_tesla_entity_range_fallback_amps", None)
+    params.pop("_tesla_ble_applied_amps", None)
     params.pop("_phase_load_management_applied_amps", None)
     params.pop("_rate_refusal_reason", None)
     if amps <= 0 and config_entry is not None and not stop_allowed(hass, config_entry, params):
@@ -14200,15 +14408,20 @@ async def _set_vehicle_amps_unchecked(
                             and get_ev_ownership(hass, config_entry, vehicle_id)[1] is owner)
 
                 command_params["_tesla_scheduled_rate_recovery_current"] = still_owns_scheduled_retry
-        success = await _action_set_ev_charging_amps(
-            hass,
+        success = _stamp_dynamic_rate_command(
             config_entry,
-            command_params,
+            vehicle_id,
+            await _action_set_ev_charging_amps(
+                hass,
+                config_entry,
+                command_params,
+            ),
         )
         params["max_charge_amps"] = command_params.get("max_charge_amps")
         for key in (
             "_tesla_native_submitted_amps",
             "_tesla_entity_range_fallback_amps",
+            "_tesla_ble_applied_amps",
             "_rate_refusal_reason",
         ):
             if key in command_params:
@@ -16633,6 +16846,11 @@ async def _dynamic_ev_update_surplus(
                 # Sub-amp standby draw cannot become a controllable amp for
                 # a waiting Tesla or one with a confirmed open contactor.
                 observed_power_kw = 0.0
+        # Only a car that can actually take power shares the solar split.
+        v_state["can_take_power"] = (
+            _ev_can_take_power(hass, config_entry, vid, v_params, charging_state)
+            if v_params.get("charger_type", "tesla") == "tesla" else True
+        )
         if vid == vehicle_id:
             observed_current_power_kw = observed_power_kw
             current_vehicle_power_available = observed_power_available
@@ -16659,6 +16877,7 @@ async def _dynamic_ev_update_surplus(
             # never count an unobserved uncertain Start as reusable solar.
             actual_power_kw = 0.0
         total_ev_power_kw += actual_power_kw
+        v_state["split_draw_kw"] = actual_power_kw
 
     restart_telemetry_pending = _tesla_restart_telemetry_pending(state)
     external_tesla_charge_active = (
@@ -18268,6 +18487,9 @@ def _phase_applied_amps(
     """Return the rate after phase and provider limits for this request."""
     applied_amps = params.get("_tesla_native_submitted_amps") if native_rate_accepted else None
     if applied_amps is None:
+        # A BLE write the car clamped: keep the rate it actually applied.
+        applied_amps = params.get("_tesla_ble_applied_amps")
+    if applied_amps is None:
         applied_amps = params.get(
             "_tesla_entity_range_fallback_amps",
             params.get("_phase_load_management_applied_amps", requested_amps),
@@ -19488,6 +19710,161 @@ async def _dynamic_ev_update_sigenergy_evdc_native_solar(
         state["native_solar_grid_import_logged"] = False
 
 
+def _tesla_rate_readback_amps(
+    reading_state: Any, commanded_at: Optional[float]
+) -> Optional[float]:
+    """Return a charge-current reading usable for rate reconciliation.
+
+    A fresh reading always counts.  Streaming integrations report only
+    changes, so an older reading also counts when the car reported it after
+    PowerSync's last rate command.  A pre-command value that was never
+    re-reported proves nothing about that command.
+    """
+    amps, error, _age = _phase_current_state_amps(reading_state)
+    if amps is not None:
+        return amps
+    if not str(error or "").startswith("reading is stale") or commanded_at is None:
+        return None
+    observed_at = (
+        getattr(reading_state, "last_reported", None)
+        or getattr(reading_state, "last_updated", None)
+    )
+    attributes = getattr(reading_state, "attributes", {}) or {}
+    unit = str(attributes.get("unit_of_measurement") or "").strip().lower()
+    try:
+        if observed_at.timestamp() <= commanded_at or unit not in ("a", "amp", "amps"):
+            return None
+        return abs(float(str(reading_state.state).strip()))
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+async def _reconcile_dynamic_tesla_rate_readback(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    vehicle_id: str,
+    state: Dict[str, Any],
+    params: Mapping[str, Any],
+    current_amps: int,
+) -> int:
+    """Return the car's reported rate when it persistently ignores ours.
+
+    Tessie, Tesla Fleet and Teslemetry accept a charge-current write without
+    confirming that the car applied it.  If the car keeps reporting another
+    setting while it charges, the controller would otherwise trust its own
+    rate for hours and never resend it (Discord #410).  The caller uses the
+    returned rate for this cycle only, so the normal adjustment resends the
+    target; a refused resend keeps the commanded rate and waits for the
+    backed-off retry instead of repeating every cycle.
+    """
+    if (
+        params.get("charger_type", "tesla") != "tesla"
+        or vehicle_id == DEFAULT_VEHICLE_ID
+        or vehicle_id.startswith("ble_")
+        or current_amps <= 0
+        or state.get("transport_recovery_pending")
+        or state.get("physical_restart_required")
+    ):
+        state.pop("rate_readback_mismatch", None)
+        return current_amps
+
+    now = time.time()
+    commanded_at = state.get("rate_command_at")
+    if not isinstance(commanded_at, (int, float)):
+        commanded_at = None
+    references = [commanded_at]
+    started_at = state.get("last_start_command_at")
+    if isinstance(started_at, datetime):
+        try:
+            references.append(started_at.timestamp())
+        except (OverflowError, OSError, ValueError):
+            pass
+    if any(
+        reference is not None
+        and now - reference < _TESLA_RATE_READBACK_SETTLE_SECONDS
+        for reference in references
+    ):
+        state.pop("rate_readback_mismatch", None)
+        return current_amps
+
+    power_kw, power_available = await _get_observed_ev_power_reading_kw(
+        hass, vehicle_id, dict(params)
+    )
+    if not power_available or power_kw <= _ACTIVE_EV_POWER_EPSILON_KW:
+        # Not charging: the setting cannot be judged against the session.
+        state.pop("rate_readback_mismatch", None)
+        return current_amps
+    entity_id = await _get_tesla_ev_number_entity(
+        hass, vehicle_id, warn_on_missing=False, config_entry=config_entry
+    )
+    reading = _tesla_rate_readback_amps(
+        hass.states.get(entity_id) if entity_id else None, commanded_at
+    )
+    if reading is None:
+        # No usable reading this cycle; keep any pending observation.
+        return current_amps
+
+    reported_amps = int(round(reading))
+    if reported_amps <= 0 or abs(reported_amps - current_amps) < 1:
+        state.pop("rate_readback_mismatch", None)
+        if reported_amps > 0:
+            state.pop("rate_readback_corrections", None)
+        return current_amps
+    try:
+        measured_amps = power_kw * 1000 / (
+            max(1.0, float(params.get("voltage", 240) or 240))
+            * (3 if int(params.get("phases", 1) or 1) == 3 else 1)
+        )
+    except (TypeError, ValueError):
+        return current_amps
+    if abs(measured_amps - reported_amps) >= abs(measured_amps - current_amps):
+        # The measured draw fits the commanded rate better than the reading,
+        # so the reading may predate the car applying the command.
+        state.pop("rate_readback_mismatch", None)
+        return current_amps
+
+    mismatch = state.get("rate_readback_mismatch")
+    if (
+        not isinstance(mismatch, dict)
+        or mismatch.get("commanded") != current_amps
+        or mismatch.get("reported") != reported_amps
+    ):
+        state["rate_readback_mismatch"] = {
+            "commanded": current_amps,
+            "reported": reported_amps,
+            "since": now,
+        }
+        return current_amps
+    if now - mismatch.get("since", now) < _TESLA_RATE_READBACK_CONFIRM_SECONDS:
+        return current_amps
+
+    corrections = int(state.get("rate_readback_corrections", 0) or 0)
+    corrected_at = state.get("rate_readback_corrected_at")
+    retry_seconds = min(
+        _TESLA_RATE_READBACK_MAX_RETRY_SECONDS,
+        _TESLA_RATE_READBACK_RETRY_SECONDS * (2 ** max(0, corrections - 1)),
+    )
+    if (
+        corrections
+        and isinstance(corrected_at, (int, float))
+        and now - corrected_at < retry_seconds
+    ):
+        return current_amps
+
+    state.pop("rate_readback_mismatch", None)
+    state["rate_readback_corrections"] = corrections + 1
+    state["rate_readback_corrected_at"] = now
+    _LOGGER.warning(
+        "Dynamic EV: %s reports %sA on %s while charging, but PowerSync set "
+        "%sA; the car did not apply it, resending the charge rate",
+        vehicle_id,
+        reported_amps,
+        entity_id,
+        current_amps,
+    )
+    return reported_amps
+
+
 @guard_ev_control
 async def _dynamic_ev_update(
     hass: HomeAssistant,
@@ -19823,6 +20200,14 @@ async def _dynamic_ev_update(
             _LOGGER.debug("Dynamic EV: No valid grid power for switch-only Price Level adjustment")
             return
 
+    reconciled_amps = await _reconcile_dynamic_tesla_rate_readback(
+        hass, config_entry, vehicle_id, state, params, current_amps
+    )
+    if not _session_is_current():
+        return
+    readback_adopted = reconciled_amps != current_amps
+    current_amps = reconciled_amps
+
     # Convert to kW for cleaner math (matching HA automation)
     # battery_power: Positive = discharging, Negative = charging
     battery_power_kw = (live_status.get("battery_power", 0) or 0) / 1000
@@ -20140,6 +20525,10 @@ async def _dynamic_ev_update(
                 state.pop("physical_restart_required", None)
         elif not amps_set:
             _LOGGER.warning(f"Dynamic EV: Failed to set amps to {new_amps}A")
+    elif readback_adopted:
+        # The car's own rate already matches the target; no command needed.
+        state["current_amps"] = current_amps
+        state["target_amps"] = current_amps
 
     # Update session tracking (battery target mode)
     try:
@@ -22112,6 +22501,8 @@ async def _action_start_ev_charging_dynamic_locked(
         ),
         "vehicle_name": full_params.get("vehicle_name"),
         "session_id": None,  # Will be set when session tracking starts
+        # Start-time rate writes are still settling at the first ticks.
+        "rate_command_at": time.time(),
     }
     if transport_pending:
         _mark_tesla_plan_pending(_dynamic_ev_state[entry_id][vehicle_id], start_amps)

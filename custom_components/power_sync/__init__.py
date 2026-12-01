@@ -1019,6 +1019,7 @@ from .const import (
     CONF_INVERTER_SLAVE_ID,
     CONF_INVERTER_TOKEN,
     CONF_INVERTER_RATED_POWER_W,
+    CONF_INVERTER_FOLLOWER_UNIT_IDS,
     CONF_INVERTER_RESTORE_SOC,
     CONF_FRONIUS_LOAD_FOLLOWING,
     # Enphase credentials for JWT token refresh
@@ -1140,6 +1141,7 @@ from .const import (
     CONF_SOLAREDGE_PORT,
     CONF_SOLAREDGE_SLAVE_ID,
     CONF_SOLAREDGE_RATED_POWER_W,
+    CONF_SOLAREDGE_FOLLOWER_UNIT_IDS,
     CONF_SOLAREDGE_ENTITY_PREFIX,
     CONF_SOLAREDGE_DC_CURTAILMENT_ENABLED,
     DEFAULT_SOLAREDGE_PORT,
@@ -11062,6 +11064,10 @@ class InverterStatusView(HomeAssistantView):
                 entity_prefix=entry.options.get(
                     CONF_INVERTER_ENTITY_PREFIX,
                     entry.data.get(CONF_INVERTER_ENTITY_PREFIX, ""),
+                ),
+                follower_unit_ids=entry.options.get(
+                    CONF_INVERTER_FOLLOWER_UNIT_IDS,
+                    entry.data.get(CONF_INVERTER_FOLLOWER_UNIT_IDS, ""),
                 ),
                 hass=self._hass,
                 entry_id=entry.entry_id,
@@ -25498,9 +25504,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             CONF_SOLAREDGE_ENTITY_PREFIX,
             entry.data.get(CONF_SOLAREDGE_ENTITY_PREFIX, ""),
         )
+        follower_unit_ids = entry.options.get(
+            CONF_SOLAREDGE_FOLLOWER_UNIT_IDS,
+            entry.data.get(CONF_SOLAREDGE_FOLLOWER_UNIT_IDS, ""),
+        )
 
         controller = entry_data.get("solaredge_controller")
-        controller_key = (host, int(port), int(slave_id), float(rated_power_w), entity_prefix)
+        controller_key = (
+            host,
+            int(port),
+            int(slave_id),
+            float(rated_power_w),
+            entity_prefix,
+            repr(follower_unit_ids),
+        )
         if (
             not isinstance(controller, SolarEdgeController)
             or entry_data.get("solaredge_controller_key") != controller_key
@@ -25512,6 +25529,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 rated_power_w=float(rated_power_w),
                 entity_prefix=entity_prefix,
                 hass=hass,
+                follower_unit_ids=follower_unit_ids,
             )
             entry_data["solaredge_controller"] = controller
             entry_data["solaredge_controller_key"] = controller_key
@@ -29087,6 +29105,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         CONF_INVERTER_ENTITY_PREFIX,
                         entry.data.get(CONF_INVERTER_ENTITY_PREFIX, ""),
                     ),
+                    follower_unit_ids=entry.options.get(
+                        CONF_INVERTER_FOLLOWER_UNIT_IDS,
+                        entry.data.get(CONF_INVERTER_FOLLOWER_UNIT_IDS, ""),
+                    ),
                     hass=hass,
                     entry_id=entry.entry_id,
                 )
@@ -32658,16 +32680,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     async_dispatcher_send(
                         hass, f"power_sync_curtailment_updated_{entry.entry_id}"
                     )
-                    if limit is None:
+                    mixed = bool(
+                        getattr(controller, "last_limit_readback_was_mixed", lambda: False)()
+                    )
+                    if limit is None and not mixed:
                         _LOGGER.warning(
                             "SolarEdge curtailment pending: current active-power limit unavailable"
                         )
                         return
                     current_state = "pending"
-                    _LOGGER.warning(
-                        "SolarEdge owned curtailment limit is %s%%; applying %s%%",
-                        limit, target_percent,
-                    )
+                    if mixed:
+                        # Every unit answered but one drifted (for example a
+                        # follower reset to 100%): rewrite the whole site.
+                        _LOGGER.warning(
+                            "SolarEdge units report different owned limits; applying %s%%",
+                            target_percent,
+                        )
+                    else:
+                        _LOGGER.warning(
+                            "SolarEdge owned curtailment limit is %s%%; applying %s%%",
+                            limit, target_percent,
+                        )
 
                 if current_state != "curtailed":
                     _LOGGER.info(
@@ -32776,15 +32809,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             or getattr(controller, "_saved_grid_export_enabled", None) is not None
             or getattr(controller, "_saved_grid_export_limit", None) is not None
         )
-        if not force and current_state == "normal" and not has_saved_limit:
+        owns_export_limit = current_state != "normal" or has_saved_limit
+        if not force and not owns_export_limit:
             return True
 
         try:
-            _LOGGER.info(
-                "GoodWe curtailment RELEASED before %s: restoring export limit",
-                reason,
+            if owns_export_limit:
+                _LOGGER.info(
+                    "GoodWe curtailment RELEASED before %s: restoring export limit",
+                    reason,
+                )
+            else:
+                # A forced pre-export check without PowerSync curtailment may
+                # only clear a zero-export hold; the controller leaves any other
+                # installer or user export-limit setting unchanged.
+                _LOGGER.debug(
+                    "GoodWe curtailment not active before %s: checking export limiter",
+                    reason,
+                )
+            success = await controller.restore(
+                allow_zero_export_limit=False,
+                preserve_unowned_limit=not owns_export_limit,
             )
-            success = await controller.restore(allow_zero_export_limit=False)
             store = entry_data.get("store")
             snapshot_getter = getattr(controller, "get_grid_export_restore_state", None)
             if store and callable(snapshot_getter):
@@ -37697,10 +37743,59 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         return (
             active_battery_system == BATTERY_SYSTEM_TESLA
-            and (method == "tariff" or cloud_handoff)
+            and (method == "tariff" or cloud_handoff
+                 or _local_powerwall_runtime.get("gateway_unreadable_cloud_call") is call)
             and type(power) in (int, float) and power == 0
             and call.data.get("grid_import_target_w") is None
         )
+
+    def _cloud_renewal_while_gateway_unread(direction, call):
+        """A targetless cloud force is renewing while the gateway poll is stale.
+
+        Renew it from the cloud instead of restoring it only to fail the
+        native attempt again.
+        """
+        state = force_charge_state if direction == "charge" else force_discharge_state
+        native_session = _local_powerwall_runtime.get("powerwall_native_max_charge")
+        coordinator = _local_powerwall_runtime.get("powerwall_local", {}).get("coordinator")
+        polled = getattr(coordinator, "last_success_monotonic", None)
+        power = call.data.get("power_w", 0)
+        return bool(
+            type(power) in (int, float) and power == 0
+            and call.data.get("grid_import_target_w") is None
+            and state.get("active") and not state.get("native_max_charge")
+            and not state.get("native_tariff_force")
+            and not state.get("powerwall_local_dispatch")
+            and not (native_session is not None and native_session.pending)
+            and not (type(polled) in (int, float) and 0 <= time.monotonic() - polled <= 90))
+
+    def _native_gateway_unreadable(error):
+        """Whether native control failed only because the gateway was unreadable.
+
+        Live 2026-12-01: two optimizer exports were lost while the gateway's
+        Wi-Fi dropped. Only a failure with no native session left (so no
+        native write can be in effect) qualifies; a pending native restore
+        keeps its own cleanup and is not overwritten from the cloud.
+        """
+        from .powerwall_local.exceptions import PowerwallUnreachableError
+        from .powerwall_local.native_max_charge import NativeMaxChargeError
+        controller = _local_powerwall_runtime.get("powerwall_native_max_charge")
+        if controller is not None and controller.pending:
+            return False
+        reason = getattr(getattr(controller, "adapter", None), "guard_denial_reason", None)
+        if reason in ("native_limit_evidence_unavailable", "native_snapshot_stale"):
+            return True
+        seen = set()
+        while error is not None and id(error) not in seen:
+            seen.add(id(error))
+            if isinstance(error, (PowerwallUnreachableError, asyncio.TimeoutError)):
+                return True
+            if isinstance(error, NativeMaxChargeError) and str(error) in (
+                    "Exact native Max restoration baseline is unavailable",
+                    "Native Max restore baseline is unavailable"):
+                return True
+            error = error.__cause__ or error.__context__
+        return False
 
     async def _cloud_tariff_charge_headroom_blocked(power_w, grid_import_target_w=None):
         """Check a known charge refusal before changing an active battery hold."""
@@ -37860,7 +37955,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def _try_native_max_charge(call, duration, deadline):
         if _cloud_tariff_control_requested(call):
             return None
-        return await _try_native_powerwall_force("charge", call, duration, deadline)
+        if _cloud_renewal_while_gateway_unread("charge", call):
+            _local_powerwall_runtime["gateway_unreadable_cloud_call"] = call
+            return None
+        try:
+            return await _try_native_powerwall_force("charge", call, duration, deadline)
+        except Exception as error:
+            if not _native_gateway_unreadable(error):
+                raise
+            _LOGGER.warning(
+                "Powerwall gateway could not be read for native charge (%s); using Tesla cloud tariff control",
+                type(error).__name__)
+            # _try_local_powerwall_force takes this request to the cloud path.
+            _local_powerwall_runtime["gateway_unreadable_cloud_call"] = call
+            return None
 
     async def _try_native_powerwall_force(direction, call, duration, deadline):
         from .powerwall_host import local_battery_dispatch_configured
@@ -37986,8 +38094,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                      and _native_max_context.get("targetless"))
         if native and native.pending and not same_plan and callable(revoke := getattr(native, "revoke", None)):
             revoke()
-        async with _local_powerwall_route_lock:
-            return await _try_local_powerwall_force_locked(mode, call, duration, power_w)
+        try:
+            async with _local_powerwall_route_lock:
+                return await _try_local_powerwall_force_locked(mode, call, duration, power_w)
+        finally:
+            if _local_powerwall_runtime.get("gateway_unreadable_cloud_call") is call:
+                _local_powerwall_runtime.pop("gateway_unreadable_cloud_call", None)
 
     async def _try_local_powerwall_force_locked(mode, call, duration, power_w, *, fixed_output=None):
         from .powerwall_host import local_battery_dispatch_configured
@@ -38013,8 +38125,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 and not local_battery_dispatch_configured(entry.data)):
             raise HomeAssistantError("Local V1R requires a paired Powerwall gateway")
         requested_at = _local_powerwall_runtime.get("battery_route_requested_at") or dt_util.utcnow().timestamp()
-        native = (await _try_native_powerwall_force(mode, call, duration, requested_at + duration * 60)
-                  if fixed_output is None else None)
+        native = None
+        if fixed_output is None:
+            from .powerwall_local.exceptions import PowerwallUnreachableError
+            try:
+                if _cloud_renewal_while_gateway_unread(mode, call):
+                    raise PowerwallUnreachableError("gateway poll is still stale")
+                native = await _try_native_powerwall_force(mode, call, duration, requested_at + duration * 60)
+            except Exception as error:
+                if not _native_gateway_unreadable(error):
+                    raise
+                _LOGGER.warning(
+                    "Powerwall gateway could not be read for native %s (%s); using Tesla cloud tariff control",
+                    mode, type(error).__name__)
+                # This one request uses the cloud tariff path.
+                _local_powerwall_runtime["gateway_unreadable_cloud_call"] = call
+                try:
+                    if await _prepare_cloud_tariff_control(mode, call):
+                        return None
+                finally:
+                    if _local_powerwall_runtime.get("gateway_unreadable_cloud_call") is call:
+                        _local_powerwall_runtime.pop("gateway_unreadable_cloud_call", None)
+                raise
         if native is not None:
             return native
         await _stop_native_max_charge()
@@ -48800,6 +48932,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         CONF_INVERTER_ENTITY_PREFIX,
                         entry.data.get(CONF_INVERTER_ENTITY_PREFIX, ""),
                     ),
+                    follower_unit_ids=entry.options.get(
+                        CONF_INVERTER_FOLLOWER_UNIT_IDS,
+                        entry.data.get(CONF_INVERTER_FOLLOWER_UNIT_IDS, ""),
+                    ),
                     hass=hass,
                     entry_id=entry.entry_id,
                 )
@@ -48983,6 +49119,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     entity_prefix=entry.options.get(
                         CONF_INVERTER_ENTITY_PREFIX,
                         entry.data.get(CONF_INVERTER_ENTITY_PREFIX, ""),
+                    ),
+                    follower_unit_ids=entry.options.get(
+                        CONF_INVERTER_FOLLOWER_UNIT_IDS,
+                        entry.data.get(CONF_INVERTER_FOLLOWER_UNIT_IDS, ""),
                     ),
                     hass=hass,
                     entry_id=entry.entry_id,

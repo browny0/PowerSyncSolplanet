@@ -4537,6 +4537,255 @@ def test_dynamic_battery_target_uses_immediate_near_full_taper(monkeypatch):
     assert set_amps_calls == [22]
 
 
+_TESSIE_RATE_ENTITY = "number.n3bula_charge_current"
+
+
+def _tessie_rate_readback_session(monkeypatch, *, reported_amps, power_kw=5.0,
+                                  owner_mode="price_level_opportunity",
+                                  reported_age=None, set_result=True,
+                                  grid_power=1600, **state_extra):
+    """Discord #410: a Price Level session that believes it holds 32 A."""
+    set_amps_calls: list[int] = []
+    now = datetime.now(timezone.utc)
+    reported_at = now - reported_age if reported_age is not None else now
+    hass = _Hass([
+        _State(
+            _TESSIE_RATE_ENTITY,
+            str(reported_amps),
+            {"unit_of_measurement": "A", "min": 0, "max": 32},
+            last_updated=min(reported_at, now - timedelta(hours=2)),
+            last_reported=reported_at,
+        ),
+    ])
+
+    async def not_unplugged(*args, **kwargs):
+        return False
+
+    async def fake_live_status(*args, **kwargs):
+        # Price Level at 3c with plenty of site headroom: the target is 32 A.
+        return {"battery_power": 0, "grid_power": grid_power, "solar_power": 6200,
+                "battery_soc": 77.0}
+
+    async def fake_set_ev_charging_amps(hass, config_entry, params):
+        set_amps_calls.append(params["amps"])
+        return set_result
+
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", not_unplugged)
+    monkeypatch.setattr(actions, "_get_tesla_live_status", fake_live_status)
+    # The real rate wrappers run, so they stamp the command time.
+    monkeypatch.setattr(actions, "_action_set_ev_charging_amps", fake_set_ev_charging_amps)
+    monkeypatch.setattr(actions, "_tesla_vehicle_away_location", AsyncMock(return_value=None))
+    monkeypatch.setattr(actions.dt_util, "utcnow", lambda: now)
+    monkeypatch.setattr(
+        actions, "_get_tesla_ev_number_entity", AsyncMock(return_value=_TESSIE_RATE_ENTITY)
+    )
+    monkeypatch.setattr(
+        actions,
+        "_get_observed_ev_power_reading_kw",
+        AsyncMock(return_value=(power_kw, power_kw is not None)),
+    )
+    # A private session table, so these sessions never leak into later tests.
+    monkeypatch.setattr(actions, "_dynamic_ev_state", {})
+    actions._dynamic_ev_state["entry-1"] = {
+        "VIN123": {
+            "active": True,
+            "current_amps": 32,
+            "target_amps": 32,
+            "charging_started": True,
+            "rate_command_at": time.time() - 3600,
+            "params": {
+                "dynamic_mode": "battery_target",
+                "owner_mode": owner_mode,
+                "charger_type": "tesla",
+                "vehicle_vin": "VIN123",
+                "target_battery_charge_kw": 0.0,
+                "reserve_battery_charge": False,
+                "max_grid_import_kw": 12.5,
+                "min_charge_amps": 5,
+                "max_charge_amps": 32,
+                "voltage": 240,
+                "phases": 1,
+            },
+            **state_extra,
+        }
+    }
+    return hass, set_amps_calls, actions._dynamic_ev_state["entry-1"]["VIN123"]
+
+
+def _age_rate_readback_mismatch(state, seconds):
+    mismatch = state.get("rate_readback_mismatch")
+    if mismatch:
+        mismatch["since"] -= seconds
+
+
+def _run_rate_readback_ticks(hass, state, ticks=2):
+    for _ in range(ticks):
+        asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", "VIN123"))
+        _age_rate_readback_mismatch(state, 61)
+
+
+def test_dynamic_ev_update_keeps_the_ev_control_guard():
+    assert hasattr(actions._dynamic_ev_update, "__wrapped__")
+    assert hasattr(actions._set_vehicle_amps, "__wrapped__")
+    assert not hasattr(actions._reconcile_dynamic_tesla_rate_readback, "__wrapped__")
+    assert not hasattr(actions._stamp_dynamic_rate_command, "__wrapped__")
+
+
+def test_dynamic_battery_target_resends_rate_the_car_did_not_apply(monkeypatch):
+    """Discord #410: Tessie accepted 32 A but the car stayed at 20 A for hours."""
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=20
+    )
+
+    # One fresh disagreeing sample is not enough: cloud readback can lag.
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", "VIN123"))
+    assert set_amps_calls == []
+    assert state["current_amps"] == 32
+
+    # The car still reports 20 A a minute later while drawing power.
+    _age_rate_readback_mismatch(state, 61)
+    before = time.time()
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", "VIN123"))
+
+    assert set_amps_calls == [32]
+    assert state["current_amps"] == 32
+    assert state["rate_command_at"] >= before
+    assert "rate_readback_mismatch" not in state
+
+
+def test_dynamic_rate_readback_backs_off_when_the_car_keeps_ignoring_it(monkeypatch):
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=20
+    )
+    _run_rate_readback_ticks(hass, state)
+    assert set_amps_calls == [32]
+
+    # The car ignores the resend too. After it settles, the mismatch is seen
+    # again, but the next resend waits for the retry interval.
+    state["rate_command_at"] -= 120
+    _run_rate_readback_ticks(hass, state)
+    assert set_amps_calls == [32]
+
+    state["rate_readback_corrected_at"] -= 300
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", "VIN123"))
+    assert set_amps_calls == [32, 32]
+    assert state["rate_readback_corrections"] == 2
+
+
+def test_refused_rate_resend_waits_for_the_backoff(monkeypatch):
+    """A refused resend must not turn into a command every control cycle."""
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=20, set_result=False
+    )
+    _run_rate_readback_ticks(hass, state)
+    assert set_amps_calls == [32]
+    assert state["current_amps"] == 32
+
+    _run_rate_readback_ticks(hass, state, ticks=4)
+    assert set_amps_calls == [32]
+    assert state["rate_readback_corrections"] == 1
+
+    state["rate_readback_corrected_at"] -= 300
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", "VIN123"))
+    assert set_amps_calls == [32, 32]
+
+
+def test_streamed_rate_reported_after_the_command_counts_when_old(monkeypatch):
+    """Streaming integrations report only changes, so the reading ages."""
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=20, reported_age=timedelta(minutes=10),
+        rate_command_at=time.time() - 900,
+    )
+    _run_rate_readback_ticks(hass, state)
+    assert set_amps_calls == [32]
+
+
+def test_adopted_rate_matching_the_target_needs_no_command(monkeypatch):
+    # The site is at its import limit, so the target is whatever the car draws.
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=20, grid_power=12500
+    )
+    _run_rate_readback_ticks(hass, state)
+    assert set_amps_calls == []
+    assert state["current_amps"] == 20
+
+
+def test_superseded_post_command_reading_is_not_adopted(monkeypatch):
+    """A slow poll can catch the old rate just after a reduction to 20 A."""
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=32, power_kw=4.8, grid_power=12500,
+        reported_age=timedelta(seconds=897), rate_command_at=time.time() - 900,
+    )
+    state["current_amps"] = state["target_amps"] = 20
+    _run_rate_readback_ticks(hass, state, ticks=3)
+    assert set_amps_calls == []
+    assert state["current_amps"] == 20
+    assert "rate_readback_mismatch" not in state
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "matching_readback",
+        "recent_command",
+        "recent_start",
+        "no_measured_draw",
+        "stale_pre_command_reading",
+        "manual_fixed_rate",
+        "transport_recovery",
+        "ble_loadpoint",
+    ],
+)
+def test_dynamic_rate_readback_does_not_resend_without_persistent_evidence(
+    monkeypatch, case
+):
+    extra = {}
+    reported = 20
+    power_kw = 5.0
+    reported_age = None
+    if case == "matching_readback":
+        reported = 32
+    elif case == "recent_command":
+        extra["rate_command_at"] = time.time() - 10
+    elif case == "recent_start":
+        extra["last_start_command_at"] = datetime.now().astimezone() - timedelta(seconds=10)
+    elif case == "no_measured_draw":
+        power_kw = 0.0
+    elif case == "stale_pre_command_reading":
+        reported_age = timedelta(hours=2)
+    elif case == "transport_recovery":
+        extra["transport_recovery_pending"] = True
+    hass, set_amps_calls, state = _tessie_rate_readback_session(
+        monkeypatch, reported_amps=reported, power_kw=power_kw,
+        reported_age=reported_age, **extra,
+    )
+    if case == "manual_fixed_rate":
+        # A user-started fixed rate keeps its existing hold semantics.
+        state["params"].update(
+            {"owner_mode": "manual", "dynamic_mode": "manual", "fixed_charge_amps": 32}
+        )
+    if case in ("recent_command", "recent_start"):
+        _run_rate_readback_ticks(hass, state)
+        assert "rate_readback_mismatch" not in state
+        assert set_amps_calls == []
+        return
+    if case in ("ble_loadpoint", "transport_recovery"):
+        # Recovery has its own resend path; reconciliation stays out of it.
+        state["rate_readback_mismatch"] = {"commanded": 32, "reported": 20, "since": 0}
+        result = asyncio.run(actions._reconcile_dynamic_tesla_rate_readback(
+            hass, _Entry(), "ble_car" if case == "ble_loadpoint" else "VIN123",
+            state, state["params"], 32,
+        ))
+        assert result == 32
+        assert "rate_readback_mismatch" not in state
+        return
+
+    _run_rate_readback_ticks(hass, state)
+
+    assert set_amps_calls == []
+    assert state["current_amps"] == 32
+
+
 def test_battery_acceptance_learner_rejects_a_single_transient_sample():
     learner: dict = {}
 
@@ -22562,3 +22811,210 @@ def test_smart_schedule_switch_without_live_charging_keeps_stop_then_start(monke
         hass, entry, _smart_schedule_switch_params(vin, "smart_schedule_solar_surplus")))
 
     stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("readback,expected", [(5, True), (9, None), (12, None), (1, True)])
+def test_ble_rate_write_clamped_by_car_counts_as_received(monkeypatch, caplog, readback, expected):
+    """Live 2026-12-01: a 1 A write read back 5 A first; the car got the write."""
+    caplog.set_level(logging.INFO)
+    old = datetime.now(timezone.utc) - timedelta(minutes=5)
+    hass = _Hass([_State("number.car_charging_amps", "9", {"min": 1, "max": 32}, last_updated=old),
+                  _State("button.car_force_data_update", "unknown")])
+    _add_ble_session_snapshot(hass, charging_state="Charging", current="9")
+    native, packet = "sensor.car_current_limit", "sensor.car_current_limit_sample"
+    for entity in (native, packet):
+        hass.entity_registry.entities[entity] = SimpleNamespace(
+            entity_id=entity, platform="esphome", config_entry_id="ble-test-entry",
+            device_id="ble-test-device", unique_id=entity, disabled_by=None)
+    hass.states._states[native] = _State(native, "9", last_updated=old)
+    hass.states._states[packet] = _State(packet, json.dumps({"v": 1, "x": 9, "t": old.isoformat()}))
+    clock = [0.0]
+    original = hass.services.async_call
+
+    async def call(domain, service, data, **kwargs):
+        await original(domain, service, data, **kwargs)
+        if domain == "number":
+            now = datetime.now(timezone.utc)
+            hass.states._states[native] = _State(native, str(readback), last_updated=now)
+            hass.states._states[packet] = _State(packet, json.dumps(
+                {"v": 1, "x": readback, "t": now.isoformat()}))
+
+    async def sleep(seconds):
+        clock[0] += seconds
+
+    hass.services.async_call = call
+    monkeypatch.setattr(actions, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]), sleep=sleep, timeout=asyncio.timeout))
+    params = {}
+    result = asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 1, params=params))
+    assert result is expected
+    assert ("rate write received: the car reports 5" in caplog.text) is (readback == 5)
+    assert params.get("_tesla_ble_applied_amps") == (5 if readback == 5 else None)
+
+
+def _idle_bridge_hass(state="Stopped", power="0", age_seconds=5):
+    stamp = datetime.now(timezone.utc) - timedelta(seconds=age_seconds)
+    hass = _Hass([
+        _State("switch.car_charger", "off"),
+        _State("binary_sensor.car_ble_status", "on", last_updated=stamp),
+        _State("sensor.car_charging_state", state, last_updated=stamp),
+        _State("sensor.car_charging_state_sample", json.dumps(
+            {"v": 1, "t": stamp.isoformat(), "x": state}), last_updated=stamp),
+        _State("sensor.car_charger_power", power, {"unit_of_measurement": "kW"}, last_updated=stamp),
+        _State("sensor.car_charger_power_sample", json.dumps(
+            {"v": 1, "t": stamp.isoformat(), "x": float(power)}), last_updated=stamp),
+    ])
+    _add_ble_charge_registry(hass)
+    for entity in ("sensor.car_charging_state_sample", "sensor.car_charger_power_sample",
+                   "binary_sensor.car_ble_status"):
+        hass.entity_registry.entities[entity] = SimpleNamespace(
+            entity_id=entity, platform="esphome", config_entry_id="ble-test-entry",
+            device_id="ble-test-device", unique_id=entity, disabled_by=None)
+    return hass
+
+
+@pytest.mark.parametrize("scenario,expected", [
+    ("stopped", "stopped"), ("no_power", None), ("charging", None), ("drawing", None),
+    ("stale", None), ("after_command", None), ("before_command", "stopped"),
+])
+def test_ble_stop_skipped_only_for_fresh_idle_bridge_reading(scenario, expected):
+    """Live 2026-12-01: Stops sent to an already stopped car came back unconfirmed."""
+    from power_sync.automations import ev_ownership
+
+    hass = _idle_bridge_hass(
+        state={"no_power": "No Power", "charging": "Charging"}.get(scenario, "Stopped"),
+        power="7.2" if scenario == "drawing" else "0",
+        age_seconds=120 if scenario == "stale" else 5,
+    )
+    entry = _Entry()
+    if scenario in {"after_command", "before_command"}:
+        at = datetime.now(timezone.utc) - timedelta(seconds=7 if scenario == "after_command" else 60)
+        ev_ownership.get_ev_last_commands(hass, entry)[
+            ev_ownership._ownership_loadpoint_id(hass, entry, "VIN")] = {
+                "command": "start", "at": at.isoformat(), "success": True}
+    assert actions._ble_reads_not_charging(hass, entry, "car", "VIN") == expected
+
+
+def _split_state(**cars):
+    return {vid: {"active": True, "paused": False, "priority": prio, "current_amps": amps,
+                  "can_take_power": can, "params": {"voltage": 230, "phases": 1,
+                                                     "min_charge_amps": 1, "max_charge_amps": 32}}
+            for vid, (prio, amps, can) in cars.items()}
+
+
+def test_solar_split_ignores_car_that_cannot_take_power(monkeypatch):
+    """Live 2026-12-01: blocked, unpowered TESSY halved W3RT1E's surplus."""
+    monkeypatch.setitem(actions._dynamic_ev_state, "e", _split_state(
+        tessy=(1, 0, False), w3=(2, 1, True)))
+    assert actions._distribute_surplus("e", "w3", 6.0, "even") == 6.0
+    assert actions._distribute_surplus("e", "tessy", 6.0, "even") == 0.0
+
+
+def test_solar_split_gives_short_surplus_to_priority_car_not_trickles(monkeypatch):
+    actions._surplus_split_active.pop("e", None)
+    monkeypatch.setitem(actions._dynamic_ev_state, "e", _split_state(
+        tessy=(1, 0, True), w3=(2, 0, True)))
+    # 2.5 kW cannot give both cars 6 A (2 x 1.38 kW): all to priority 1.
+    assert actions._distribute_surplus("e", "tessy", 2.5, "even") == 2.5
+    assert actions._distribute_surplus("e", "w3", 2.5, "even") == 0.0
+    # Enough for both (with the 10% resume margin): an even split.
+    assert actions._distribute_surplus("e", "tessy", 6.0, "even") == 3.0
+    assert actions._distribute_surplus("e", "w3", 6.0, "even") == 3.0
+    # Once splitting, a dip to just above both minimums keeps the split ...
+    assert actions._distribute_surplus("e", "w3", 2.8, "even") == pytest.approx(1.4)
+    # ... and below them goes back to one car; resuming needs the margin.
+    assert actions._distribute_surplus("e", "w3", 2.7, "even") == 0.0
+    assert actions._distribute_surplus("e", "w3", 2.9, "even") == 0.0
+    assert actions._distribute_surplus("e", "w3", 3.1, "even") == pytest.approx(1.55)
+
+
+def test_solar_split_caps_car_at_max_and_passes_remainder(monkeypatch):
+    actions._surplus_split_active.pop("e", None)
+    state = _split_state(tessy=(1, 0, True), w3=(2, 0, True))
+    state["tessy"]["params"]["max_charge_amps"] = 16  # 3.68 kW
+    monkeypatch.setitem(actions._dynamic_ev_state, "e", state)
+    assert actions._distribute_surplus("e", "tessy", 12.0, "even") == pytest.approx(3.68)
+    assert actions._distribute_surplus("e", "w3", 12.0, "even") == pytest.approx(7.36)  # its own max
+    # priority_first: the remainder only goes to car 2 when it meets 6 A.
+    assert actions._distribute_surplus("e", "w3", 4.5, "priority_first") == 0.0
+    assert actions._distribute_surplus("e", "w3", 6.0, "priority_first") == pytest.approx(2.32)
+
+
+@pytest.mark.parametrize("scenario,expected", [
+    ("charging", True), ("ha_no_power", False), ("bridge_no_power", False),
+    ("stale_bridge_no_power", True), ("blocked", False), ("fresh_bridge_over_ha", True),
+])
+def test_ev_can_take_power_needs_power_and_a_usable_route(monkeypatch, scenario, expected):
+    from power_sync import tesla_ev_recovery
+
+    hass = _idle_bridge_hass(
+        state="No Power" if "bridge_no_power" in scenario else "Charging",
+        age_seconds=3600 if scenario.startswith("stale") else 5)
+    entry = _Entry()
+    monkeypatch.setattr(actions, "_resolve_ble_prefix_for_vehicle", lambda *a: "car")
+    monkeypatch.setattr(tesla_ev_recovery, "get_vehicle_route", lambda *a, **k: (
+        {"kind": "blocked", "reason": "ble_recovery"} if scenario == "blocked" else None))
+    ha_state = "no_power" if scenario in {"ha_no_power", "fresh_bridge_over_ha"} else "charging"
+    if scenario == "ha_no_power":
+        monkeypatch.setattr(actions, "_resolve_ble_prefix_for_vehicle", lambda *a: "")
+    assert actions._ev_can_take_power(hass, entry, "LRWYHCEK8TC828420", {}, ha_state) is expected
+
+
+def test_solar_split_reserves_draw_of_excluded_car(monkeypatch):
+    """Codex P1: a blocked car still drawing keeps its draw out of the split."""
+    state = _split_state(tessy=(1, 13, False), w3=(2, 13, True))
+    state["tessy"]["split_draw_kw"] = 3.0
+    monkeypatch.setitem(actions._dynamic_ev_state, "e", state)
+    assert actions._distribute_surplus("e", "w3", 6.0, "even") == pytest.approx(3.0)
+
+
+def test_ble_clamped_rate_is_kept_as_applied_rate(monkeypatch):
+    """Codex P2: the controller keeps the rate the car applied (5 A), not 1 A."""
+    params = {"_tesla_ble_applied_amps": 5}
+    assert actions._phase_applied_amps(params, 1) == 5
+    assert actions._phase_applied_amps({}, 1) == 1
+
+
+def test_solar_split_keeps_dropped_cars_draw_during_stop_delay(monkeypatch):
+    """Codex P2: a car dropped from the split still draws until it stops."""
+    actions._surplus_split_active["e"] = False
+    state = _split_state(tessy=(1, 6, True), w3=(2, 6, True))
+    state["w3"]["split_draw_kw"] = 1.15  # still at 5 A while its stop delay runs
+    monkeypatch.setitem(actions._dynamic_ev_state, "e", state)
+    assert actions._distribute_surplus("e", "tessy", 2.5, "even") == pytest.approx(1.35)
+    assert actions._distribute_surplus("e", "w3", 2.5, "even") == 0.0
+
+
+@pytest.mark.parametrize("samples,expected", [((5, 9), None), ((9, 5), True)])
+def test_ble_clamp_follows_latest_native_sample(monkeypatch, samples, expected):
+    """Codex P2: a later reading back at the old value cancels the clamp."""
+    old = datetime.now(timezone.utc) - timedelta(minutes=5)
+    hass = _Hass([_State("number.car_charging_amps", "9", {"min": 1, "max": 32}, last_updated=old),
+                  _State("button.car_force_data_update", "unknown")])
+    _add_ble_session_snapshot(hass, charging_state="Charging", current="9")
+    native, packet = "sensor.car_current_limit", "sensor.car_current_limit_sample"
+    for entity in (native, packet):
+        hass.entity_registry.entities[entity] = SimpleNamespace(
+            entity_id=entity, platform="esphome", config_entry_id="ble-test-entry",
+            device_id="ble-test-device", unique_id=entity, disabled_by=None)
+    hass.states._states[native] = _State(native, "9", last_updated=old)
+    hass.states._states[packet] = _State(packet, json.dumps({"v": 1, "x": 9, "t": old.isoformat()}))
+    clock = [0.0]
+
+    def publish(value):
+        now = datetime.now(timezone.utc)
+        hass.states._states[native] = _State(native, str(value), last_updated=now)
+        hass.states._states[packet] = _State(packet, json.dumps({"v": 1, "x": value, "t": now.isoformat()}))
+
+    async def sleep(seconds):
+        clock[0] += seconds
+        if clock[0] == 2:
+            publish(samples[0])
+        elif clock[0] == 20:
+            publish(samples[1])
+
+    monkeypatch.setattr(actions, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]), sleep=sleep, timeout=asyncio.timeout))
+    params = {}
+    assert asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 1, params=params)) is expected
+    assert params.get("_tesla_ble_applied_amps") == (5 if expected else None)
