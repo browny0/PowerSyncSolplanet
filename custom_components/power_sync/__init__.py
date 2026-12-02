@@ -3615,6 +3615,35 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
                 )
             )
 
+    # A BLE-only configuration has no Fleet row carrying the VIN that a Wall
+    # Connector reports. The configured VIN=prefix mapping is the explicit
+    # physical identity for that bridge, so resolve the connector's VIN to the
+    # mapped bridge row. Without this, the connector becomes a separate SOC-less
+    # "Wall Connector" row and the EV display shows no battery level (#480).
+    ble_row_by_mapped_vin: dict[str, str] = {}
+    if ev_provider == EV_PROVIDER_TESLA_BLE and wc_observations:
+        from .const import CONF_TESLA_BLE_VEHICLE_MAPPING
+        from .tesla_ble_mapping import (
+            TeslaBleMappingError,
+            parse_tesla_ble_vehicle_mapping,
+        )
+
+        try:
+            ble_mapping = parse_tesla_ble_vehicle_mapping(
+                config.get(CONF_TESLA_BLE_VEHICLE_MAPPING)
+            )
+        except TeslaBleMappingError:
+            ble_mapping = {}
+        for mapped_vin, mapped_prefix in ble_mapping.items():
+            mapped_row_id = f"ble_{mapped_prefix}"
+            if mapped_prefix in ble_prefixes and any(
+                _vehicle_has_exact_identifier(vehicle, mapped_row_id)
+                for vehicle in vehicles
+            ):
+                ble_row_by_mapped_vin[_vehicle_identity_key(mapped_vin)] = (
+                    mapped_row_id
+                )
+
     for (
         wc_power,
         wc_connected,
@@ -3628,16 +3657,47 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
             _ev_observed_at(wc_observed_at)
         ):
             continue
-        matched = _apply_wall_connector_observation(
-            vehicles,
-            wc_power,
-            wc_connected,
-            wc_charging,
-            wc_vin,
-            wc_observed_at,
-            allow_heuristic=len(wc_observations) == 1,
-            source_device_ids=wc_device_ids,
-        )
+        mapped_ble_row_id = ble_row_by_mapped_vin.get(_vehicle_identity_key(wc_vin))
+        # Exact row only: identifier matching also accepts substrings, so one
+        # prefix contained in another must not claim both bridges.
+        mapped_ble_rows = [
+            vehicle for vehicle in vehicles
+            if mapped_ble_row_id
+            and _vehicle_has_exact_identifier(vehicle, mapped_ble_row_id)
+        ]
+        if (
+            mapped_ble_rows
+            # A held BLE command blocks control evidence for that bridge; the
+            # connector must not turn it into a charging claim for control.
+            and not (
+                include_control_evidence
+                and any(row.get("transport_quarantined") for row in mapped_ble_rows)
+            )
+            and not any(
+                wc_device_ids.intersection(set(vehicle.get("_source_device_ids") or ()))
+                for vehicle in vehicles
+            )
+        ):
+            matched = _apply_wall_connector_observation(
+                mapped_ble_rows,
+                wc_power,
+                wc_connected,
+                wc_charging,
+                mapped_ble_row_id,
+                wc_observed_at,
+                allow_heuristic=False,
+            )
+        else:
+            matched = _apply_wall_connector_observation(
+                vehicles,
+                wc_power,
+                wc_connected,
+                wc_charging,
+                wc_vin,
+                wc_observed_at,
+                allow_heuristic=len(wc_observations) == 1,
+                source_device_ids=wc_device_ids,
+            )
         if not matched:
             connector_connected = wc_connected
             connector_charging = wc_charging or wc_power > 0.05
@@ -9493,7 +9553,13 @@ class PowerwallSettingsView(HomeAssistantView):
             if type(local_grid) is bool:
                 grid_charging_enabled, grid_charging_state_known = local_grid, True
 
-            from .powerwall_control import diagnostic_snapshot
+            control_status = None
+            user = request.get("hass_user")
+            site_control = entry_data.get("powerwall_site_control") if entry_data else None
+            if user is not None and user.is_admin and site_control is not None:
+                from .powerwall_control import diagnostic_snapshot
+
+                control_status = diagnostic_snapshot(self._hass, site_control)
 
             result = {
                 "success": True,
@@ -9504,8 +9570,7 @@ class PowerwallSettingsView(HomeAssistantView):
                 "grid_charging_state_known": grid_charging_state_known,
                 "solar_curtailment_enabled": solar_curtailment_enabled,
                 "manual_export_override": manual_export_override,
-                "control_status": (diagnostic_snapshot(self._hass, entry_data["powerwall_site_control"])
-                                   if entry_data and entry_data.get("powerwall_site_control") else None),
+                "control_status": control_status,
                 "capabilities": {
                     "storm_mode": bool(tesla_capabilities.get("storm_mode", False)),
                     "off_grid_vehicle_charging_reserve": bool(
@@ -12139,6 +12204,9 @@ class FoxESSSettingsView(HomeAssistantView):
                 "battery_max_charge_power": data.get("battery_max_charge_power"),
                 "battery_max_discharge_power": data.get("battery_max_discharge_power"),
                 "model_family": data.get("model_family"),
+                "settings_read_only": bool(
+                    getattr(getattr(getattr(foxess_coordinator, "_controller", None), "_register_map", None), "settings_read_only", False)
+                ),
             }
 
             _LOGGER.info(
@@ -36218,11 +36286,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         headers: dict[str, str],
         expected_percent: int,
         *,
-        attempts: int = 4,
+        attempts: int = 9,
         delay_seconds: float = 2.0,
         is_current: Callable[[], bool] | None = None,
     ) -> bool:
-        """Confirm an accepted Tesla reserve write reached site_info."""
+        """Confirm an accepted Tesla reserve write reached site_info.
+
+        Tesla's cloud site_info lags an accepted write: live 2026-12-01 it
+        kept returning the previous reserve for more than the old 8 s window,
+        so correct writes were reported as unverified. Back off over about a
+        minute (2, 3, 4.5, 6.75, 10, then 12 s) before giving up.
+        """
         for attempt in range(1, attempts + 1):
             if is_current is not None and not is_current():
                 _LOGGER.info(
@@ -36231,7 +36305,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 )
                 return False
             if attempt > 1:
-                await asyncio.sleep(delay_seconds)
+                await asyncio.sleep(min(12.0, delay_seconds * 1.5 ** (attempt - 2)))
                 if is_current is not None and not is_current():
                     _LOGGER.info(
                         "Tesla backup-reserve readback for site %s was "
@@ -36265,7 +36339,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     attempts,
                 )
                 return True
-            _LOGGER.warning(
+            (_LOGGER.warning if attempt == attempts else _LOGGER.debug)(
                 "Tesla backup-reserve readback for site %s is %s, expected %d%% "
                 "(attempt %d/%d)",
                 site_id,

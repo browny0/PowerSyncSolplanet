@@ -4146,6 +4146,128 @@ def test_tesla_charging_lookup_prefers_active_duplicate_vin_provider():
     assert charging_state == "sensor.n3bula_charging"
 
 
+def _free_and_metered_tesla_hass(
+    *, fleet_switch: str = "on", teslemetry_switch: str = "off"
+):
+    """Owner layout 2026-12-01: one car exposed by Teslemetry and Tesla Fleet."""
+    vin = "LRWYHCEK3PC907290"
+    # Teslemetry registered first and is the healthier device, so neither the
+    # registry order nor the health score can be what selects Fleet.
+    metered = SimpleNamespace(id="teslemetry-device", identifiers={("teslemetry", vin)})
+    free = SimpleNamespace(id="fleet-device", identifiers={("tesla_fleet", vin)})
+    rows = [
+        ("button.tessy_wake_2", "2026-11-30T12:57:24+00:00", metered),
+        ("binary_sensor.tessy_status_2", "on", metered),
+        ("binary_sensor.tessy_charge_cable_2", "on", metered),
+        ("switch.tessy_charge_2", teslemetry_switch, metered),
+        ("number.tessy_charge_current_2", "32", metered),
+        ("number.tessy_charge_limit_2", "80", metered),
+        ("sensor.tessy_battery_level_2", "66.9", metered),
+        ("button.tessy_wake", "2026-11-23T06:47:06+00:00", free),
+        ("binary_sensor.tessy_status", "on", free),
+        ("switch.tessy_charge", fleet_switch, free),
+        ("number.tessy_charge_current", "20", free),
+        ("number.tessy_charge_limit", "80", free),
+        ("sensor.tessy_battery_level", "66", free),
+    ]
+    platform = {metered.id: "teslemetry", free.id: "tesla_fleet"}
+    hass = _Hass(
+        [_State(entity_id, state) for entity_id, state, _device in rows],
+        registry_entities={
+            entity_id: SimpleNamespace(
+                entity_id=entity_id, device_id=device.id, platform=platform[device.id]
+            )
+            for entity_id, _state, device in rows
+        },
+        registry_devices={metered.id: metered, free.id: free},
+    )
+    return hass, vin
+
+
+@pytest.mark.parametrize(
+    "pattern,expected",
+    [
+        (r"switch\..*(?<!dis)charge(?:_\d+)?$", "switch.tessy_charge"),
+        (r"button\..*wake(_up)?(?:_\d+)?$", "button.tessy_wake"),
+        (r"number\..*(charging_amps|charge_current)(?:_\d+)?$", "number.tessy_charge_current"),
+        (r"number\..*charge_limit(?:_\d+)?$", "number.tessy_charge_limit"),
+    ],
+)
+def test_tesla_control_lookup_prefers_free_fleet_over_teslemetry_credits(
+    monkeypatch, pattern, expected
+):
+    """Live 2026-12-01: TESSY's stop and wakes spent Teslemetry credits.
+
+    Both providers were usable, so the free Tesla Fleet control must win over
+    the Teslemetry control that charges account credits per command and wake.
+    """
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
+    hass, vin = _free_and_metered_tesla_hass()
+
+    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == expected
+
+
+def test_tesla_control_lookup_skips_credit_exhausted_teslemetry(monkeypatch):
+    """A Teslemetry control in credit cooldown cannot execute a command."""
+    hass, vin = _free_and_metered_tesla_hass(fleet_switch="unknown")
+    pattern = r"switch\..*(?<!dis)charge(?:_\d+)?$"
+
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
+    # A stale free provider still must not mask usable Teslemetry controls.
+    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == (
+        "switch.tessy_charge_2"
+    )
+
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {"teslemetry": datetime.now()})
+    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == (
+        "switch.tessy_charge"
+    )
+
+
+def test_tesla_control_lookup_skips_any_provider_in_credit_cooldown(monkeypatch):
+    """A Fleet payment cooldown must hand commands to usable Teslemetry."""
+    hass, vin = _free_and_metered_tesla_hass()
+    pattern = r"switch\..*(?<!dis)charge(?:_\d+)?$"
+
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {"tesla_fleet": datetime.now()})
+
+    assert asyncio.run(actions._get_tesla_ev_entity(hass, pattern, vin)) == (
+        "switch.tessy_charge_2"
+    )
+
+
+def test_tesla_telemetry_lookup_keeps_health_selection_across_providers(monkeypatch):
+    """The free-provider preference applies to controls, not to telemetry reads."""
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
+    hass, vin = _free_and_metered_tesla_hass()
+
+    assert asyncio.run(
+        actions._get_tesla_ev_entity(hass, r"binary_sensor\..*_charge_cable(?:_\d+)?$", vin)
+    ) == "binary_sensor.tessy_charge_cable_2"
+
+
+def test_tesla_credit_cooldown_is_scoped_to_the_command_provider(monkeypatch):
+    """A Teslemetry credit failure must not block Tesla Fleet commands."""
+    monkeypatch.setattr(actions, "_api_credit_exhausted", {})
+    hass, _vin = _free_and_metered_tesla_hass()
+    monkeypatch.setattr(
+        actions, "er", SimpleNamespace(async_get=lambda _hass: hass.entity_registry)
+    )
+
+    actions._mark_api_credits_exhausted(
+        actions._tesla_credit_scope(hass, "switch.tessy_charge_2")
+    )
+
+    assert not actions._is_api_credit_available(
+        actions._tesla_credit_scope(hass, "switch.tessy_charge_2")
+    )
+    assert actions._is_api_credit_available(
+        actions._tesla_credit_scope(hass, "switch.tessy_charge")
+    )
+    # Unregistered entities keep the historical Teslemetry scope.
+    assert actions._tesla_credit_scope(hass, "switch.unknown_charge") == "teslemetry"
+
+
 def test_fleet_friendly_complete_state_is_resolved_for_exact_vin():
     """A Fleet device name must not make a completed vehicle startable."""
     vin = "LRW3F7FS1NC484342"
@@ -23018,3 +23140,114 @@ def test_ble_clamp_follows_latest_native_sample(monkeypatch, samples, expected):
     params = {}
     assert asyncio.run(actions._set_ev_charging_amps_ble(hass, "car", 1, params=params)) is expected
     assert params.get("_tesla_ble_applied_amps") == (5 if expected else None)
+
+
+def _equal_limit_hass(*, sample_age=None):
+    """Bridge already at 80%: HA keeps the unchanged limit states old."""
+    old = datetime.now(timezone.utc) - timedelta(minutes=5)
+    hass = _Hass([_State("number.car_charging_limit", "80", {"min": 50, "max": 100}, last_updated=old),
+                  _State("button.car_force_data_update", "unknown")])
+    _add_ble_session_snapshot(hass, charging_state="Stopped", current="0")
+    hass.states._states["switch.car_charger"] = _State("switch.car_charger", "off")
+    hass.states._states["binary_sensor.car_ble_status"] = _State("binary_sensor.car_ble_status", "on")
+    for entity in ("sensor.car_charge_limit", "sensor.car_charging_state_sample",
+                   "sensor.car_charging_state", "switch.car_charger", "binary_sensor.car_ble_status"):
+        hass.entity_registry.entities[entity] = SimpleNamespace(
+            entity_id=entity, platform="esphome", config_entry_id="ble-test-entry",
+            device_id="ble-test-device", unique_id=entity, disabled_by=None)
+    hass.states._states["sensor.car_charge_limit"] = _State("sensor.car_charge_limit", "80", last_updated=old)
+    stamp = old if sample_age is None else datetime.now(timezone.utc) - timedelta(seconds=sample_age)
+    hass.states._states["sensor.car_charging_state_sample"] = _State(
+        "sensor.car_charging_state_sample",
+        json.dumps({"v": 1, "x": "Stopped", "t": stamp.isoformat()}), last_updated=stamp)
+    return hass, old
+
+
+@pytest.mark.parametrize("published", ["fresh", "none", "other_value"])
+def test_ble_equal_limit_write_confirms_from_a_receipted_reply(monkeypatch, published):
+    """Live 2026-12-01: Boost wrote TESSY's 80% limit while the car was at 80%.
+
+    HA never republishes the unchanged limit, so the write held all BLE
+    charging. A receipted charging-state reply after the write while the
+    bridge reads the requested limit confirms it."""
+    hass, old = _equal_limit_hass()
+    if published == "other_value":
+        hass.states._states["sensor.car_charge_limit"] = _State("sensor.car_charge_limit", "70", last_updated=old)
+    clock = [0.0]
+    original = hass.services.async_call
+
+    async def call(domain, service, data, **kwargs):
+        await original(domain, service, data, **kwargs)
+        if domain in ("button", "number") and published != "none":
+            now = datetime.now(timezone.utc)
+            hass.states._states["sensor.car_charging_state_sample"] = _State(
+                "sensor.car_charging_state_sample",
+                json.dumps({"v": 1, "x": "Stopped", "t": now.isoformat()}), last_updated=now)
+
+    async def sleep(seconds):
+        clock[0] += seconds
+
+    hass.services.async_call = call
+    monkeypatch.setattr(actions, "_wake_tesla_ble", AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]), sleep=sleep, timeout=asyncio.timeout))
+    result = asyncio.run(actions._set_ev_charge_limit_ble(hass, "car", 80))
+    writes = [c for c in hass.services.calls if c[0] == "number"]
+    if published == "fresh":
+        # Equal value: HA never republishes it, a receipted reply confirms it.
+        assert result is True and len(writes) == 1
+    elif published == "none":
+        # No fresh reply at all still refuses before any write.
+        assert result is False and writes == []
+    else:
+        # A different limit is written and needs its own new reading.
+        assert result is None and len(writes) == 1
+
+
+def test_ble_equal_limit_with_a_recent_reply_is_still_written_and_confirmed(monkeypatch):
+    """Codex review on #262: the bridge has no limit-specific receipt, so a
+    cached limit is never trusted to skip the write; the reply after the
+    write confirms it."""
+    hass, _ = _equal_limit_hass(sample_age=5)
+    clock = [0.0]
+    original = hass.services.async_call
+
+    async def call(domain, service, data, **kwargs):
+        await original(domain, service, data, **kwargs)
+        if domain in ("button", "number"):
+            now = datetime.now(timezone.utc)
+            hass.states._states["sensor.car_charging_state_sample"] = _State(
+                "sensor.car_charging_state_sample",
+                json.dumps({"v": 1, "x": "Stopped", "t": now.isoformat()}), last_updated=now)
+
+    async def sleep(seconds):
+        clock[0] += seconds
+
+    hass.services.async_call = call
+    monkeypatch.setattr(actions, "_wake_tesla_ble", AsyncMock(return_value=True))
+    monkeypatch.setattr(actions, "asyncio", SimpleNamespace(
+        get_running_loop=lambda: SimpleNamespace(time=lambda: clock[0]), sleep=sleep, timeout=asyncio.timeout))
+    assert asyncio.run(actions._set_ev_charge_limit_ble(hass, "car", 80)) is True
+    assert len([c for c in hass.services.calls if c[0] == "number"]) == 1
+
+
+
+@pytest.mark.parametrize(("vehicles", "vehicle", "independent"), [
+    (("LRWYHCEK3PC907290",), "LRWYHCEK8TC828420", True),
+    (("LRWYHCEK3PC907290",), "LRWYHCEK3PC907290", False),
+    (("ble_teslable",), "LRWYHCEK8TC828420", False),
+])
+def test_other_car_stop_neither_waits_for_nor_interrupts_a_bridge_recovery(vehicles, vehicle, independent):
+    """Live 2026-12-01: W3RT1E's commands aborted every TESSY bridge recovery.
+    Only a real VIN outside a VIN-only recovery is independent of it."""
+    from power_sync.tesla_ble_stop_recovery import ACTIVE_KEY
+
+    active = {"token": "t", "vehicles": vehicles}
+    entry = SimpleNamespace(entry_id="entry", data={}, options={})
+    hass = SimpleNamespace(data={"power_sync": {"entry": {ACTIVE_KEY: active}}})
+    route = asyncio.run(actions._tesla_transport_route(hass, entry, {"vehicle_vin": vehicle}, "stop"))
+    if independent:
+        assert not active.get("interrupted")
+        assert route != {"kind": "ha"} or route is None
+    else:
+        assert active.get("interrupted") is True and route == {"kind": "ha"}
