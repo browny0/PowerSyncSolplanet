@@ -1,0 +1,117 @@
+"""Live PV headroom tracking for a PowerSync-owned Solplanet export."""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+import logging
+
+
+_LOGGER = logging.getLogger(__name__)
+INITIAL_RESERVE_W = 500
+PV_MARGIN_W = 50
+STEP_W = 500
+RAMP_W = 250
+SETTLE_SECONDS = 60
+PROBE_INTERVAL_SECONDS = 300
+MAX_SAMPLE_AGE_SECONDS = 150
+CHANGE_TOLERANCE_W = 100
+
+
+@dataclass(frozen=True)
+class ExportSample:
+    solar_w: float
+    battery_w: float
+    inverter_w: float
+    reported_at: datetime
+    inverter_reported_at: datetime
+
+
+class SolplanetExportFeedback:
+    """Conservatively adjust discharge and periodically test for curtailed PV."""
+
+    def __init__(self, inverter_limit_w: float) -> None:
+        self.inverter_limit_w = inverter_limit_w
+        self.settle_after: datetime | None = None
+        self.next_probe_at: datetime | None = None
+        self.last_sample_at: datetime | None = None
+        self.last_inverter_sample_at: datetime | None = None
+        self.probe_baseline: ExportSample | None = None
+        self.probe_wait_samples = 0
+
+    def initial_limit(self, requested_w: float, sample: ExportSample | None) -> int:
+        solar_w = sample.solar_w if sample else 0
+        return max(0, int(min(
+            requested_w, self.inverter_limit_w - solar_w - INITIAL_RESERVE_W,
+        )))
+
+    def schedule_written(self, now: datetime) -> None:
+        self.settle_after = now + timedelta(seconds=SETTLE_SECONDS)
+        if self.next_probe_at is None:
+            self.next_probe_at = now + timedelta(seconds=PROBE_INTERVAL_SECONDS)
+        self.probe_baseline = None
+        self.probe_wait_samples = 0
+
+    def propose(
+        self,
+        sample: ExportSample,
+        now: datetime,
+        current_w: int,
+        requested_w: float,
+    ) -> tuple[int, str] | None:
+        if self.last_sample_at is not None and sample.reported_at <= self.last_sample_at:
+            return None
+        if (
+            self.last_inverter_sample_at is not None
+            and sample.inverter_reported_at <= self.last_inverter_sample_at
+        ):
+            return None
+        if self.settle_after is not None and min(
+            sample.reported_at, sample.inverter_reported_at
+        ) < self.settle_after:
+            return None
+
+        headroom_w = self.inverter_limit_w - sample.inverter_w - PV_MARGIN_W
+        ceiling = max(0, int(min(requested_w, current_w + headroom_w)))
+        if ceiling < current_w - CHANGE_TOLERANCE_W:
+            return ceiling, "adjust"
+        if self.probe_baseline is not None:
+            if sample.battery_w > self.probe_baseline.battery_w - 200:
+                self.last_sample_at = sample.reported_at
+                self.last_inverter_sample_at = sample.inverter_reported_at
+                self.probe_wait_samples += 1
+                if self.probe_wait_samples >= 3:
+                    _LOGGER.warning(
+                        "Solplanet PV probe could not confirm a battery power decrease; "
+                        "holding the reduced limit until the next sample"
+                    )
+                    self.probe_baseline = None
+                    self.probe_wait_samples = 0
+                return None
+            target = min(ceiling, current_w + RAMP_W)
+            return target, "finish_probe"
+        if (
+            self.next_probe_at is not None
+            and now >= self.next_probe_at
+            and current_w >= STEP_W + CHANGE_TOLERANCE_W
+            and sample.battery_w >= current_w - STEP_W
+        ):
+            return current_w - STEP_W, "probe"
+        if ceiling > current_w + CHANGE_TOLERANCE_W:
+            return min(ceiling, current_w + RAMP_W), "adjust"
+        self.last_sample_at = sample.reported_at
+        self.last_inverter_sample_at = sample.inverter_reported_at
+        return None
+
+    def applied(
+        self, sample: ExportSample, now: datetime, kind: str, *, wrote: bool,
+    ) -> None:
+        self.last_sample_at = sample.reported_at
+        self.last_inverter_sample_at = sample.inverter_reported_at
+        if kind == "probe" and wrote:
+            self.probe_baseline = sample
+            self.probe_wait_samples = 0
+            self.next_probe_at = now + timedelta(seconds=PROBE_INTERVAL_SECONDS)
+        elif self.probe_baseline is not None:
+            self.probe_baseline = None
+            self.probe_wait_samples = 0
+        if wrote:
+            self.settle_after = now + timedelta(seconds=SETTLE_SECONDS)

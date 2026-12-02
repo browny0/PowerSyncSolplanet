@@ -46,34 +46,51 @@ charging and positive while discharging; grid power is positive while
 importing and negative while exporting. When no house-load sensor is available,
 PowerSync estimates load from solar, grid, and battery power.
 
-Set **Inverter AC capacity** to the inverter's total AC rating. On each
-PowerSync force-discharge update, battery discharge is capped to the lower of
-the requested discharge, that inverter capacity, and inverter AC capacity
-minus the current solar forecast. The forecast comes from PowerSync's own
-provider-neutral optimizer data, so it works with any supported forecast
-provider. A fresh forecast means the latest optimizer result is no older than
-two optimization intervals; without one, the requested discharge is retained.
-The cap has no additional safety margin. During optimizer-managed discharge,
-PowerSync checks the forecast-derived limit during an active export. The
-Solplanet coordinator remembers the requested power and end time, and on each
-30-second refresh adjusts the schedule output-power number when the effective
-limit changes by more than 100 W. The adjustment passes through the network
-export guard and leaves the schedule slots unchanged. The Solplanet integration
-still reads and writes the full schedule payload internally. If the forecast
-becomes unavailable, the last limit is retained. A failed write is retried on
-the next refresh, and stopping or replacing the export ends the tracking.
-Optimizer hardware-window extensions can still replace the schedule when a new
-duration is required.
-This follows forecast updates, not changes in live measured solar alone.
+Set **Inverter AC capacity** to the inverter's total AC rating. PowerSync uses
+live Solplanet inverter AC output, PV and battery power, not a solar forecast,
+to manage headroom during a PowerSync-requested battery export. At the start
+it reserves the measured PV plus 500 W. It then aims for inverter AC output
+50 W below the inverter rating, increasing the battery limit in steps of at
+most 250 W or reducing it when the AC reading is above the target. Changes
+of 100 W or less are ignored to limit unnecessary writes, so the actual
+headroom can differ from 50 W. Household consumption does not change this
+inverter output target.
+
+About every five minutes, when the battery is discharging close to its limit,
+PowerSync briefly reduces the limit by 500 W to reveal capacity for potentially
+curtailed PV. It waits for fresh, settled readings and requires a measured
+battery decrease before completing the probe. It then adjusts according to
+the observed inverter AC headroom. A probe that cannot confirm a decrease is
+abandoned after three fresh samples. The requested power, battery maximum and
+network export guard continue to apply.
+
+The Solplanet coordinator checks every 30 seconds; the Solplanet integration
+normally updates these sensors every 60 seconds. PowerSync requires PV,
+battery and inverter readings no more than 150 seconds old, and waits for new
+readings at least 60 seconds after a power change. Inverter AC power must be
+available from an unambiguous Solplanet inverter sensor. If readings are stale
+or unavailable, it
+holds the last limit and logs a warning. If they are unavailable when an
+export starts, it reserves only 500 W until readings return, so PV can be
+curtailed. Failed writes are retried; stopping or replacing an export ends
+tracking. Tracking is in memory and is not recovered after a Home Assistant
+restart until PowerSync issues a new discharge command. This feedback reduces
+curtailment but cannot prevent it between readings, and changing clouds can
+affect probe results. Verify the behavior on your inverter before relying on it.
+
+Adjustments change the schedule output-power number, leaving schedule slots
+unchanged. The Solplanet integration still reads and writes the full schedule
+payload internally. Optimizer hardware-window extensions can still replace the
+schedule, retaining the current live limit.
 
 PowerSync requires the integration's **Replace Schedule Day** and
 **Clear Schedule** actions. A force charge/discharge replaces that day's
 complete slot list with the temporary slot. `pin` uses the requested charge
-power, capped at the configured charge maximum; `pout` uses the requested
-discharge power, capped by the configured discharge maximum and, when fresh
-solar forecasts are available, inverter AC headroom. It then selects Custom
-mode. On restore, PowerSync calls **Clear Schedule** with `day: all` and
-selects Self-consumption mode, removing schedule slots from every day. Update
+power, capped at the configured charge maximum; `pout` uses the live-headroom
+discharge limit described above, capped by the requested and configured
+discharge maximums. It then selects Custom mode. On restore, PowerSync calls
+**Clear Schedule** with `day: all` and selects Self-consumption mode, removing
+schedule slots from every day. Update
 the Solplanet integration if either action is unavailable.
 
 Temporary charge, discharge, and zero-power hold use the most recent half-hour

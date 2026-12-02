@@ -76,29 +76,11 @@ def _run(coordinator, action):
     asyncio.run(coordinator._execute_optimizer_action(action))
 
 
-def test_solplanet_forecast_changes_do_not_replace_optimizer_schedule(
+def test_solplanet_live_power_changes_do_not_replace_optimizer_schedule(
     opt_module, clock,
 ):
-    class SolplanetEnergy:
-        forecast_kw = 4.0
-        last_power_w = 6000
-
-        def forecast_limited_discharge_power_changed(self, requested_w):
-            return abs(min(requested_w, 10000 - self.forecast_kw * 1000)
-                       - self.last_power_w) > 100
-
-    energy = SolplanetEnergy()
-
-    class ServiceBattery(_FakeBattery):
-        async def force_discharge(self, *args, **kwargs):
-            result = await super().force_discharge(*args, **kwargs)
-            if result is not False:
-                energy.last_power_w = min(
-                    kwargs["power_w"], 10000 - energy.forecast_kw * 1000
-                )
-            return result
-
-    battery = ServiceBattery(force_discharge_result=True)
+    energy = SimpleNamespace(data={"solar_power": 4.0, "battery_power": 5.5})
+    battery = _FakeBattery(force_discharge_result=True)
     coordinator, _, actions, _ = _controller(
         opt_module, soc=0.9, projected=0.8, battery=battery, slots=6,
     )
@@ -114,9 +96,9 @@ def test_solplanet_forecast_changes_do_not_replace_optimizer_schedule(
     _run(coordinator, actions[0])
     assert battery.force_discharge_calls == []
 
-    energy.forecast_kw = 2.0
+    energy.data["solar_power"] = 2.0
     _run(coordinator, actions[0])
-    energy.forecast_kw = 5.0
+    energy.data["solar_power"] = 5.0
     _run(coordinator, actions[0])
     assert battery.force_discharge_calls == []
 

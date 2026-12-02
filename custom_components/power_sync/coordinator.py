@@ -12204,6 +12204,7 @@ class SolplanetEnergyCoordinator(
         entry_id: str = "",
     ) -> None:
         from .inverters.solplanet import SolplanetBatteryController
+        from .inverters.solplanet_feedback import SolplanetExportFeedback
 
         self._entry_id = entry_id
         self._controller = SolplanetBatteryController(
@@ -12217,6 +12218,8 @@ class SolplanetEnergyCoordinator(
         self._energy_acc = EnergyAccumulator(hass, "solplanet", entry_id)
         self._validated = False
         self._export_request: tuple[int, float] | None = None
+        self._export_feedback: SolplanetExportFeedback | None = None
+        self._export_telemetry_stale = False
         self._control_lock = asyncio.Lock()
 
         super().__init__(
@@ -12241,7 +12244,7 @@ class SolplanetEnergyCoordinator(
                 return stale
             raise UpdateFailed(f"Solplanet entity read failed: {exc}") from exc
 
-        await self._refresh_export_for_forecast()
+        await self._refresh_export_from_live_pv()
 
         solar_kw = status["solar_power"]
         grid_kw = status["grid_power"]
@@ -12296,45 +12299,83 @@ class SolplanetEnergyCoordinator(
             if not self._native_control_allowed("Solplanet force_charge"):
                 return False
             self._export_request = None
+            self._export_feedback = None
             return await self._controller.force_charge(duration_minutes, power_w)
 
     async def force_discharge(self, duration_minutes: int, power_w: int) -> bool:
+        from .inverters.solplanet_feedback import SolplanetExportFeedback
+
         async with self._control_lock:
             if not self._native_control_allowed("Solplanet force_discharge"):
                 return False
+            requested_w = self._controller.discharge_power_limit_w(power_w)
+            await self._controller._ensure_entities()
+            now = dt_util.utcnow()
+            sample = self._controller.export_sample(now)
+            previous = self._export_request
+            feedback = self._export_feedback
+            last_power_w = self._controller._last_discharge_power_w
+            if (
+                previous is not None
+                and time.monotonic() < previous[1]
+                and feedback is not None
+                and last_power_w is not None
+            ):
+                initial_w = min(requested_w, last_power_w)
+            else:
+                feedback = SolplanetExportFeedback(self._controller._inverter_ac_limit_w)
+                initial_w = feedback.initial_limit(requested_w, sample)
+                if sample is None:
+                    _LOGGER.warning(
+                        "Solplanet export has no fresh PV, battery and inverter telemetry; starting with "
+                        "only 500 W reserved and holding until telemetry returns"
+                    )
             self._export_request = None
+            self._export_feedback = None
             result = await self._controller.force_discharge(
-                duration_minutes,
-                power_w,
-                solar_forecast_kw=self._current_solar_forecast_kw(),
+                duration_minutes, initial_w,
             )
             if result:
+                feedback.schedule_written(dt_util.utcnow())
+                self._export_feedback = feedback
+                self._export_telemetry_stale = sample is None
                 self._export_request = (
-                    int(power_w),
+                    int(requested_w),
                     time.monotonic() + duration_minutes * 60,
                 )
             return result
 
-    async def _refresh_export_for_forecast(self) -> None:
-        """Re-cap an active export as the PV forecast changes."""
+    async def _refresh_export_from_live_pv(self) -> None:
+        """Adjust a PowerSync-owned export using fresh PV and battery readings."""
         request = self._export_request
-        if request is None:
+        feedback = self._export_feedback
+        if request is None or feedback is None:
             return
         power_w, deadline = request
         if time.monotonic() >= deadline:
             return
-        forecast = self._current_solar_forecast_kw()
-        if (
-            isinstance(forecast, bool)
-            or not isinstance(forecast, (int, float))
-            or not math.isfinite(forecast)
-            or forecast < 0
-        ):
+        now = dt_util.utcnow()
+        sample = self._controller.export_sample(now)
+        if sample is None:
+            if not self._export_telemetry_stale:
+                _LOGGER.warning(
+                    "Solplanet live export telemetry is stale or unavailable; "
+                    "holding the last discharge limit"
+                )
+                self._export_telemetry_stale = True
             return
-        target_w = self._controller.discharge_power_limit_w(
-            power_w, solar_forecast_kw=forecast,
-        )
-        if not self._controller.forecast_limited_discharge_power_changed(target_w):
+        if self._export_telemetry_stale:
+            _LOGGER.info("Solplanet live export telemetry recovered")
+            self._export_telemetry_stale = False
+        current_w = self._controller._last_discharge_power_w
+        if current_w is None:
+            return
+        proposal = feedback.propose(sample, now, current_w, power_w)
+        if proposal is None:
+            return
+        target_w, kind = proposal
+        if not self._controller.discharge_power_changed(target_w):
+            feedback.applied(sample, now, kind, wrote=False)
             return
 
         runtime = self.hass.data.get(DOMAIN, {}).get(self._entry_id, {})
@@ -12344,15 +12385,36 @@ class SolplanetEnergyCoordinator(
             async with self._control_lock:
                 if (
                     self._export_request is not request
+                    or self._export_feedback is not feedback
                     or time.monotonic() >= deadline
                     or not self._native_control_allowed("Solplanet discharge refresh")
                 ):
                     return False
 
                 async def apply(authorized_w: float) -> bool:
-                    if not self._controller.forecast_limited_discharge_power_changed(authorized_w):
-                        return True
-                    return await self._controller.update_discharge_power(authorized_w)
+                    latest = self._controller.export_sample(dt_util.utcnow())
+                    if (
+                        latest is None
+                        or latest.reported_at != sample.reported_at
+                        or latest.inverter_reported_at != sample.inverter_reported_at
+                    ):
+                        _LOGGER.warning(
+                            "Solplanet export refresh skipped because its telemetry changed or expired"
+                        )
+                        return False
+                    wrote = self._controller.discharge_power_changed(authorized_w)
+                    if wrote and not await self._controller.update_discharge_power(authorized_w):
+                        return False
+                    applied_kind = kind if authorized_w == target_w else "adjust"
+                    feedback.applied(sample, dt_util.utcnow(), applied_kind, wrote=wrote)
+                    if wrote:
+                        _LOGGER.debug(
+                            "Solplanet live export %s: %.0f W, PV %.0f W, "
+                            "battery %.0f W, inverter AC %.0f W",
+                            applied_kind, authorized_w, sample.solar_w,
+                            sample.battery_w, sample.inverter_w,
+                        )
+                    return True
 
                 # The guard may have changed while waiting for the control lock.
                 # Do not invoke its stop callback while holding that lock.
@@ -12369,36 +12431,16 @@ class SolplanetEnergyCoordinator(
                 else await write(target_w)
             )
             if not success:
-                _LOGGER.warning("Solplanet export forecast refresh was not applied")
+                _LOGGER.warning("Solplanet live export refresh was not applied")
         except Exception as exc:
-            _LOGGER.warning("Solplanet export forecast refresh failed: %s", exc)
-
-    def _current_solar_forecast_kw(self) -> float | None:
-        """Read a fresh provider-neutral forecast from this entry's optimizer."""
-        domain_data = self.hass.data.get(DOMAIN, {})
-        runtime = (
-            domain_data.get(self._entry_id, {})
-            if isinstance(domain_data, dict)
-            else {}
-        )
-        if not isinstance(runtime, dict):
-            return None
-        optimizer = runtime.get("optimization_coordinator")
-        get_forecast = getattr(optimizer, "get_current_solar_forecast_kw", None)
-        return get_forecast() if callable(get_forecast) else None
-
-    def forecast_limited_discharge_power_changed(self, power_w: int | float) -> bool:
-        """Check whether the latest forecast changes Solplanet's scheduled cap."""
-        return self._controller.forecast_limited_discharge_power_changed(
-            power_w,
-            solar_forecast_kw=self._current_solar_forecast_kw(),
-        )
+            _LOGGER.warning("Solplanet live export refresh failed: %s", exc)
 
     async def restore_normal(self) -> bool:
         async with self._control_lock:
             if not self._native_control_allowed("Solplanet restore_normal"):
                 return False
             self._export_request = None
+            self._export_feedback = None
             domain_data = self.hass.data.get(DOMAIN, {})
             runtime = (
                 domain_data.get(self._entry_id, {})
@@ -12423,6 +12465,7 @@ class SolplanetEnergyCoordinator(
             if not self._native_control_allowed("Solplanet set_backup_mode"):
                 return False
             self._export_request = None
+            self._export_feedback = None
             return await self._controller.set_backup_mode()
 
     async def restore_work_mode_from_idle(self) -> bool:
@@ -12430,6 +12473,7 @@ class SolplanetEnergyCoordinator(
             if not self._native_control_allowed("Solplanet restore_work_mode_from_idle"):
                 return False
             self._export_request = None
+            self._export_feedback = None
             return await self._controller.restore_work_mode_from_idle()
 
     async def set_backup_reserve(self, percent: int) -> bool:

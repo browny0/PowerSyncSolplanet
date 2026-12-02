@@ -10,6 +10,9 @@ from typing import Any
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 
+from ..battery_telemetry import oldest_entity_report
+from .solplanet_feedback import ExportSample, MAX_SAMPLE_AGE_SECONDS
+
 _LOGGER = logging.getLogger(__name__)
 
 _ENTITY_SUFFIXES: dict[str, tuple[str, ...]] = {
@@ -51,6 +54,7 @@ class SolplanetBatteryController:
         self._max_discharge_w = float(max_discharge_kw) * 1000
         self._inverter_ac_limit_w = float(inverter_ac_limit_kw) * 1000
         self._entity_map: dict[str, str] = {}
+        self._inverter_sensor_warning = False
         self._active_schedule_day: str | None = None
         self._active_schedule_slot: dict[str, int | str] | None = None
         self._last_discharge_power_w: int | None = None
@@ -111,6 +115,50 @@ class SolplanetBatteryController:
         )
         if load_power:
             entity_map["load_power"] = load_power
+        battery_unique_id = next(
+            (
+                (entry.unique_id or "").lower()
+                for entry in entries
+                if entry.entity_id == entity_map.get("battery_power")
+            ),
+            "",
+        )
+        battery_prefix = "solplanet_battery_"
+        battery_serial = (
+            battery_unique_id[len(battery_prefix):-3]
+            if battery_unique_id.startswith(battery_prefix)
+            and battery_unique_id.endswith("_pb")
+            else ""
+        )
+        inverter_candidates = [
+            entry
+            for entry in entries
+            if entry.domain == "sensor"
+            and getattr(entry, "platform", None) == "solplanet"
+            and (entry.unique_id or "").lower().startswith("solplanet_")
+            and (entry.unique_id or "").lower().endswith("_pac")
+            and not (entry.unique_id or "").lower().startswith(
+                ("solplanet_battery_", "solplanet_meter_", "solplanet_dongle_")
+            )
+        ]
+        matching = [
+            entry for entry in inverter_candidates
+            if (entry.unique_id or "").lower() == f"solplanet_{battery_serial}_pac"
+            and battery_serial
+        ]
+        if len(matching) == 1:
+            entity_map["inverter_power"] = matching[0].entity_id
+        elif len(inverter_candidates) == 1:
+            entity_map["inverter_power"] = inverter_candidates[0].entity_id
+        elif not self._inverter_sensor_warning:
+            _LOGGER.warning(
+                "Solplanet inverter AC power sensor is missing or ambiguous; "
+                "live export feedback will hold its last limit"
+            )
+            self._inverter_sensor_warning = True
+        if "inverter_power" in entity_map and self._inverter_sensor_warning:
+            _LOGGER.info("Solplanet inverter AC power sensor discovered")
+            self._inverter_sensor_warning = False
         optional_min_soc = self._find_optional_entity_in_entries(entries, "number", ("soc_min",))
         if optional_min_soc:
             entity_map["min_soc"] = optional_min_soc
@@ -191,6 +239,37 @@ class SolplanetBatteryController:
             "mode": self._current_mode(),
         }
 
+    def export_sample(self, now: datetime) -> ExportSample | None:
+        """Return fresh PV, battery and inverter readings, or no sample."""
+        if "inverter_power" not in self._entity_map:
+            self._discover_entities()
+        solar_w = self._read_number("solar_power")
+        battery_w = self._read_number("battery_power")
+        inverter_w = self._read_number("inverter_power")
+        reported_at = oldest_entity_report(
+            self.hass,
+            self._entity_map.get("solar_power"),
+            self._entity_map.get("battery_power"),
+        )
+        inverter_reported_at = oldest_entity_report(
+            self.hass, self._entity_map.get("inverter_power"),
+        )
+        if (
+            solar_w is None or solar_w < 0 or battery_w is None
+            or inverter_w is None or inverter_w < 0
+            or reported_at is None or inverter_reported_at is None
+        ):
+            return None
+        ages = [
+            (now - stamp).total_seconds()
+            for stamp in (reported_at, inverter_reported_at)
+        ]
+        if any(age < 0 or age > MAX_SAMPLE_AGE_SECONDS for age in ages):
+            return None
+        if abs((reported_at - inverter_reported_at).total_seconds()) > 90:
+            return None
+        return ExportSample(solar_w, battery_w, inverter_w, reported_at, inverter_reported_at)
+
     def _current_mode(self) -> str | None:
         entity_id = self._entity_map.get("work_mode")
         state = self.hass.states.get(entity_id) if entity_id else None
@@ -218,14 +297,9 @@ class SolplanetBatteryController:
         self,
         duration_minutes: int,
         power_w: float,
-        *,
-        solar_forecast_kw: float | None = None,
     ) -> bool:
-        """Schedule discharge within the request and forecast PV headroom."""
-        discharge_limit_w = self.discharge_power_limit_w(
-            power_w,
-            solar_forecast_kw=solar_forecast_kw,
-        )
+        """Schedule discharge within the requested battery power."""
+        discharge_limit_w = self.discharge_power_limit_w(power_w)
         success = await self._set_temporary_schedule(
             "discharge",
             duration_minutes,
@@ -238,34 +312,15 @@ class SolplanetBatteryController:
     def discharge_power_limit_w(
         self,
         power_w: float,
-        *,
-        solar_forecast_kw: float | None = None,
     ) -> int:
-        """Return the requested discharge capped by battery and PV headroom."""
+        """Return the requested discharge capped by the battery limit."""
         requested_w = float(power_w)
         if not math.isfinite(requested_w) or requested_w < 0:
             raise ValueError("Solplanet discharge power must be a finite nonnegative value")
-        discharge_limit_w = min(
-            self._max_discharge_w,
+        return min(
+            math.floor(self._max_discharge_w),
             math.floor(requested_w),
         )
-        if solar_forecast_kw is not None:
-            forecast_kw = float(solar_forecast_kw)
-            if math.isfinite(forecast_kw) and forecast_kw >= 0:
-                pv_headroom_w = max(
-                    0,
-                    math.floor(self._inverter_ac_limit_w - forecast_kw * 1000),
-                )
-                discharge_limit_w = min(discharge_limit_w, pv_headroom_w)
-                if discharge_limit_w < min(requested_w, self._max_discharge_w):
-                    _LOGGER.debug(
-                        "Capping Solplanet discharge at %d W for %.1f kW PV forecast "
-                        "and %.1f kW inverter AC limit",
-                        discharge_limit_w,
-                        forecast_kw,
-                        self._inverter_ac_limit_w / 1000,
-                    )
-        return discharge_limit_w
 
     async def update_discharge_power(self, power_w: float) -> bool:
         """Update the active discharge limit without changing its schedule slots."""
@@ -295,20 +350,16 @@ class SolplanetBatteryController:
         self._last_discharge_power_w = limit_w
         return True
 
-    def forecast_limited_discharge_power_changed(
+    def discharge_power_changed(
         self,
         power_w: float,
         *,
-        solar_forecast_kw: float | None = None,
         tolerance_w: int = 100,
     ) -> bool:
-        """Check whether a fresh forecast requires a different scheduled limit."""
+        """Check whether the requested limit differs from the last successful write."""
         if self._last_discharge_power_w is None:
             return False
-        target_w = self.discharge_power_limit_w(
-            power_w,
-            solar_forecast_kw=solar_forecast_kw,
-        )
+        target_w = self.discharge_power_limit_w(power_w)
         return abs(target_w - self._last_discharge_power_w) > tolerance_w
 
     async def set_backup_mode(self) -> bool:
