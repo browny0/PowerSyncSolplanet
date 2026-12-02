@@ -36,6 +36,16 @@ Existing `duration: Custom` discharge automations still resolve the saved custom
 
 ### Solplanet Home Assistant integration
 
+PowerSync's Solplanet compatibility requires the
+[Solplanet Home Assistant integration by calvinbui](https://github.com/calvinbui/home-assistant-solplanet).
+Install and configure it in Home Assistant first, then select its integration
+entry in PowerSync.
+
+In Home Assistant, enable the Solplanet meter's **Import current limit** and
+**Export current limit** sensors. These diagnostic entities are disabled by
+default; open the Solplanet integration's meter device, show disabled entities,
+and enable them individually.
+
 Select **Solplanet — via Solplanet Home Assistant integration** and enter the
 inverter AC capacity. PowerSync uses that value as both the maximum battery
 charge and discharge power. The optimizer battery capacity remains at its
