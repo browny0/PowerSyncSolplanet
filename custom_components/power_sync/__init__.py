@@ -3621,6 +3621,7 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
     # mapped bridge row. Without this, the connector becomes a separate SOC-less
     # "Wall Connector" row and the EV display shows no battery level (#480).
     ble_row_by_mapped_vin: dict[str, str] = {}
+    ble_prefix_by_mapped_vin: dict[str, str] = {}
     if ev_provider == EV_PROVIDER_TESLA_BLE and wc_observations:
         from .const import CONF_TESLA_BLE_VEHICLE_MAPPING
         from .tesla_ble_mapping import (
@@ -3635,14 +3636,16 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
         except TeslaBleMappingError:
             ble_mapping = {}
         for mapped_vin, mapped_prefix in ble_mapping.items():
+            if mapped_prefix not in ble_prefixes:
+                continue
+            mapped_vin_key = _vehicle_identity_key(mapped_vin)
+            ble_prefix_by_mapped_vin[mapped_vin_key] = mapped_prefix
             mapped_row_id = f"ble_{mapped_prefix}"
-            if mapped_prefix in ble_prefixes and any(
+            if any(
                 _vehicle_has_exact_identifier(vehicle, mapped_row_id)
                 for vehicle in vehicles
             ):
-                ble_row_by_mapped_vin[_vehicle_identity_key(mapped_vin)] = (
-                    mapped_row_id
-                )
+                ble_row_by_mapped_vin[mapped_vin_key] = mapped_row_id
 
     for (
         wc_power,
@@ -3748,6 +3751,34 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
             # Connection labels such as "connected" are not vehicle IDs.
             if re.fullmatch(r"[A-HJ-NPR-Z0-9]{17}", str(wc_vin or "").strip().upper()):
                 connector["_wall_connector_vehicle_unmatched"] = True
+            # A bridge exposing neither node Status nor BLE Status has no row
+            # (its link state is unknown), so the mapped path above cannot
+            # run. The connector still names the car and the user mapped that
+            # VIN to this bridge: show the bridge's battery level on the
+            # connector row (#480). SOC only; no plug, power or link evidence.
+            # Only for a single plugged-in connector: rows sharing the
+            # "Wall Connector" display name can merge, which would move this
+            # SOC onto another connector, and an unplugged one names no car.
+            unrowed_prefix = (
+                ble_prefix_by_mapped_vin.get(_vehicle_identity_key(wc_vin))
+                if (
+                    not mapped_ble_rows
+                    and len(wc_observations) == 1
+                    and (connector_connected or connector_charging)
+                )
+                else None
+            )
+            if unrowed_prefix:
+                soc_state = get_tesla_ble_battery_state(hass, unrowed_prefix)
+                try:
+                    bridge_soc = int(float(soc_state.state)) if soc_state else None
+                except (TypeError, ValueError, OverflowError):
+                    bridge_soc = None
+                if bridge_soc is not None and 0 <= bridge_soc <= 100:
+                    connector["ev_soc"] = bridge_soc
+                    connector["_soc_observed_at"] = get_tesla_ble_observed_at(
+                        hass, soc_state
+                    )
             vehicles.append(connector)
 
     coalesced = [dict(vehicle) for vehicle in coalesce_vehicle_observations(vehicles)]
@@ -16096,7 +16127,7 @@ class WeatherTodayView(HomeAssistantView):
 
     async def get(self, request: web.Request) -> web.Response:
         """Return high/low, dawn-to-dusk cloud cover and daylight for today."""
-        from .const import CONF_WEATHER_ENTITY
+        from .const import CONF_WEATHER_DISPLAY_LOCATION, CONF_WEATHER_ENTITY
         from .weather_today import async_get_weather_today
 
         try:
@@ -16113,6 +16144,11 @@ class WeatherTodayView(HomeAssistantView):
                 domain=DOMAIN,
                 force=request.query.get("refresh") == "1",
             )
+            display_location = (
+                entry.options.get(CONF_WEATHER_DISPLAY_LOCATION) if entry else None
+            )
+            if display_location:
+                payload = {**payload, "display_location": display_location}
             return web.json_response(payload)
         except Exception as e:
             _LOGGER.error("Error building today's weather: %s", e, exc_info=True)
@@ -53417,7 +53453,8 @@ class OptimizationSettingsView(HomeAssistantView):
                     return 0.0
                 if parsed <= 0:
                     return 0.0
-                return round(parsed * 100.0, 3) if parsed <= 1 else round(parsed, 3)
+                # Persisted caps are always $/kWh; show minor units/kWh.
+                return round(parsed * 100.0, 3)
 
             charge_by_time_enabled = bool(
                 config_entry
@@ -53792,8 +53829,10 @@ class OptimizationSettingsView(HomeAssistantView):
                 manual_reserve=manual_backup_reserve,
             )
         )
+        # The editable reserve stays the normal value; the read-only applied
+        # reserve reports a Controlled Calibration drain target while it holds.
         auto_applied_optimizer_reserve = (
-            round(applied_backup_reserve * 100)
+            round(opt_coordinator.active_optimizer_reserve * 100)
             if applied_backup_reserve is not None
             else None
         )
@@ -54353,7 +54392,8 @@ class OptimizationSettingsView(HomeAssistantView):
                     new_options.pop(CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE, None)
                     changes.append("Cleared max_grid_charge_price")
                 else:
-                    price_cap = price_cap / 100.0 if price_cap > 1 else price_cap
+                    # Settings contract is minor units/kWh; 1 means 1 c/kWh.
+                    price_cap = round(price_cap / 100.0, 8)
                     new_data[CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE] = price_cap
                     new_options[CONF_OPTIMIZATION_MAX_GRID_CHARGE_PRICE] = price_cap
                     changes.append(

@@ -227,6 +227,7 @@ button.read:focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px;
 .wx-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .wx-head .day { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
 .wx-head .cond { font-size: 16px; font-weight: 600; }
+.wx-location { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .wx-close { border: 0; background: none; color: var(--fg-2); cursor: pointer; width: 28px; height: 28px; border-radius: 7px; font-size: 18px; line-height: 1; }
 .wx-close:hover { background: var(--bg-2); color: var(--fg); }
 .wx-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
@@ -916,6 +917,9 @@ const PS_ACT = {
 };
 function psActionKey(action) {
   const a = String(action || '').toLowerCase();
+  // The API reports an active discharge command as "discharge": that is the
+  // battery export the plan rows show. "no_discharge" (EV preserve) is not.
+  if (a === 'discharge') return 'export';
   if (a.includes('charge') && !a.includes('discharge')) return 'charge';
   if (a.includes('export')) return 'export';
   if (a === 'idle' || a.includes('hold')) return 'hold';
@@ -2310,6 +2314,7 @@ function psWeatherChip(hass, w, open, now = Date.now()) {
   })();
   const fetched = psWxDate(w.fetched_at);
   const source = w.source ? `From <code>${psEsc(w.source)}</code>` : '';
+  const location = typeof w.display_location === 'string' ? w.display_location.trim() : '';
 
   return `<div class="wx">
     <button type="button" class="wx-chip" data-wx="toggle" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="ps-wx-pop" aria-label="${psEsc(chipLabel)}">
@@ -2317,7 +2322,11 @@ function psWeatherChip(hass, w, open, now = Date.now()) {
     </button>
     <div class="wx-pop" id="ps-wx-pop" role="dialog" aria-label="Today’s weather"${open ? '' : ' hidden'}>
       <div class="wx-head">
-        <div><div class="day">Today${day ? ` · ${psEsc(day)}` : ''}</div><div class="cond">${psEsc(cond || 'No weather forecast')}</div></div>
+        <div>
+          <div class="day">Today${day ? ` · ${psEsc(day)}` : ''}</div>
+          <div class="cond">${psEsc(cond || 'No weather forecast')}</div>
+          ${location ? `<div class="wx-location">${psEsc(location)}</div>` : ''}
+        </div>
         <button type="button" class="wx-close" data-wx="close" aria-label="Close">×</button>
       </div>
       <div class="wx-stats">
@@ -2493,13 +2502,19 @@ class PsNowCard extends PsCardBase {
     // (observed 2026-11-30). Describe the measured flow and flag the plan.
     const chargeNotFollowed = actKey === 'charge' && !restoring && !starting && !PS_MODE_TEXT[mode]
       && Number.isFinite(battery) && battery >= -0.1;
+    // The same holds for a planned export: before the discharge command is
+    // active, or after it ends, the battery can charge from solar instead
+    // (ticket #21, 2026-12-02). Exporting needs battery discharge and, when
+    // grid power is known, measured site export.
+    const exportNotFollowed = actKey === 'export' && !restoring && !starting && !PS_MODE_TEXT[mode]
+      && Number.isFinite(battery) && (battery <= 0.1 || (Number.isFinite(grid) && !gridExporting));
     let headline;
     if (restoring) headline = 'Restoring normal operation…';
     else if (starting) headline = mode === 'force_charge' ? 'Starting charge…' : 'Starting discharge…';
     else if (mode === 'force_charge' || mode === 'force_discharge') headline = control.message;
     else if (mode === 'hold_soc') headline = `Holding the battery at ${psFix(soc, 0)}%.`;
     else if (mode === 'self_consumption') headline = selfHeadline;
-    else if (chargeNotFollowed) headline = selfHeadline;
+    else if (chargeNotFollowed || exportNotFollowed) headline = selfHeadline;
     else if (actKey === 'charge') headline = `Charging${imp <= 0.05 ? ' on free power' : solar > Math.max(0.2, -battery) ? ' from solar' : ''}.`;
     else if (actKey === 'export') headline = 'Exporting to the grid.';
     else if (actKey === 'hold') headline = `Holding the battery at ${psFix(soc, 0)}%.`;
@@ -2510,6 +2525,7 @@ class PsNowCard extends PsCardBase {
     const parts = [];
     const planDriven = !restoring && !starting && !PS_MODE_TEXT[mode];
     if (chargeNotFollowed) parts.push('The plan is to charge now, but the battery is not charging.');
+    else if (exportNotFollowed) parts.push('The plan is to export now, but the battery is not exporting.');
     else if (planDriven && runEnd && runEnd - now >= 20 * 60_000) {
       parts.push(`The plan keeps ${actKey === 'self' ? 'self-consumption' : 'this going'} until <span class="num">${psEsc(psWhen(hass, runEnd))}</span>.`);
     }

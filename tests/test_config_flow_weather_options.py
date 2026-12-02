@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import math
 import asyncio
 from datetime import datetime
 import json
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+import voluptuous as vol
 
 from conftest import load_power_sync_submodule, load_real_power_sync_const
 
@@ -101,7 +103,7 @@ def _top_level_function(name: str) -> ast.FunctionDef | ast.AsyncFunctionDef:
 
 def _run_top_level_function(name: str):
     """Load one pure config-flow helper without importing Home Assistant."""
-    namespace = {"Any": object}
+    namespace = {"Any": object, "math": math}
     module = ast.Module(body=[_top_level_function(name)], type_ignores=[])
     exec(compile(module, str(CONFIG_FLOW_PATH), "exec"), namespace)
     return namespace[name]
@@ -549,6 +551,54 @@ def test_weather_entity_label_is_translated():
         assert "Optional" in step["data_description"]["weather_entity"]
         assert step["data"]["solar_forecast_provider"] == "Solar forecast provider"
         assert "falls back" in step["data_description"]["solar_forecast_provider"]
+
+
+def test_weather_options_round_trip_display_location_separately_from_forecast():
+    step = _options_flow_method("async_step_weather_options")
+    namespace = vars(load_real_power_sync_const()).copy()
+    namespace.update(
+        vol=vol,
+        BooleanSelector=lambda: bool,
+        TextSelector=lambda config: str,
+        TextSelectorConfig=dict,
+        TextSelectorType=SimpleNamespace(TEXT="text", PASSWORD="password"),
+        SelectSelector=lambda config: str,
+        SelectSelectorConfig=dict,
+        SelectSelectorMode=SimpleNamespace(DROPDOWN="dropdown"),
+        SelectOptionDict=dict,
+        _normalize_optional_entity=_run_top_level_function("_normalize_optional_entity"),
+    )
+    exec(compile(ast.Module(body=[step], type_ignores=[]), str(CONFIG_FLOW_PATH), "exec"), namespace)
+    weather_options = namespace[step.name]
+    key = "weather_display_location"
+    forecasts = {"weather_location": "4000", "weather_entity": "weather.home"}
+    saved = {**forecasts, key: "Old label"}
+    flow = SimpleNamespace(
+        _from_menu=True,
+        _get_option=saved.get,
+        _add_weather_entity_selector=lambda schema: schema.update({vol.Optional("weather_entity"): str}),
+        _remove_legacy_data_keys=lambda keys: None,
+        _save_and_finish=saved.update,
+        async_show_form=lambda **kwargs: kwargs,
+    )
+
+    schema = asyncio.run(weather_options(flow))["data_schema"]
+    label_field = next(field for field in schema.schema if field.schema == key)
+    assert label_field.description["suggested_value"] == "Old label"
+    assert key not in schema({})
+    asyncio.run(weather_options(flow, schema({**forecasts, key: "  My place  "})))
+    assert saved[key] == "My place"
+    assert {name: saved[name] for name in forecasts} == forecasts
+
+    for cleared in ({key: " "}, {}):
+        saved[key] = "My place"
+        asyncio.run(weather_options(flow, schema({**forecasts, **cleared})))
+        assert saved[key] == ""
+
+    for path in (STRINGS_PATH, TRANSLATIONS_PATH):
+        step = json.loads(path.read_text())["options"]["step"]["weather_options"]
+        assert step["data"][key] == "Weather display location"
+        assert step["data_description"][key]
 
 
 def test_ev_charging_options_include_fallback_generic_soc_sensor():
@@ -1839,6 +1889,51 @@ def test_optimization_settings_api_exposes_planned_ev_load_entity():
     assert "Cleared max_grid_export_w" in post_source
 
 
+def test_max_grid_charge_price_form_is_always_cents_ticket_215():
+    """Ticket 215: entering 1 c/kWh was saved as $1/kWh and shown as 100 c/kWh."""
+    cents_to_price = _run_top_level_function("_form_optional_cents_to_price")
+    price_to_cents = _run_top_level_function("_stored_optional_price_to_cents")
+
+    assert cents_to_price(1) == 0.01
+    assert price_to_cents(cents_to_price(1)) == 1
+    assert cents_to_price(0.5) == 0.005
+    assert price_to_cents(cents_to_price(0.5)) == 0.5
+    assert cents_to_price(30) == 0.3
+    assert price_to_cents(cents_to_price(30)) == 30
+    # A cap above $1/kWh survives a reopen/resubmit unchanged.
+    assert cents_to_price(150) == 1.5
+    assert price_to_cents(1.5) == 150
+    assert cents_to_price(price_to_cents(1.5)) == 1.5
+    # Exactly $1/kWh is 100 c/kWh both ways.
+    assert price_to_cents(1.0) == 100
+    for cleared in (None, "", 0, -5, "abc", float("nan"), float("inf")):
+        assert cents_to_price(cleared) is None
+    assert price_to_cents(None) == 0.0
+
+
+def test_max_grid_charge_price_settings_paths_have_no_dollar_guess_ticket_215():
+    """Every cents->dollars write and dollars->cents read is unconditional."""
+    init_source = INIT_PATH.read_text()
+    config_source = CONFIG_FLOW_PATH.read_text()
+    coordinator_source = (
+        CONFIG_FLOW_PATH.parent / "optimization" / "coordinator.py"
+    ).read_text()
+
+    assert "price_cap / 100.0 if price_cap > 1 else price_cap" not in init_source
+    assert "price_cap = round(price_cap / 100.0, 8)" in init_source
+    assert "if parsed <= 1 else round(parsed, 3)" not in init_source
+    assert "if parsed > 1:\n            parsed = parsed / 100.0" not in coordinator_source
+    # The options flow hands the coordinator cents, like min_export_price.
+    assert "round(max_grid_charge_price * 100.0, 6)" in config_source
+    assert '"max_grid_charge_price": max_grid_charge_price,' not in config_source
+    # Caps set from the mobile app above 200 c/kWh must still resubmit.
+    assert (
+        "default=current_max_grid_charge_price,\n"
+        "                ): NumberSelector(NumberSelectorConfig(\n"
+        '                    min=0, max=5000, step=0.1, unit_of_measurement="c/kWh",'
+    ) in config_source
+
+
 def test_optimization_settings_api_splits_manual_and_auto_applied_reserve():
     source = INIT_PATH.read_text()
     get_method = _init_class_method("OptimizationSettingsView", "get")
@@ -1848,7 +1943,9 @@ def test_optimization_settings_api_splits_manual_and_auto_applied_reserve():
     assert "split_optimizer_reserve_values(" in get_source
     assert "manual_reserve=manual_backup_reserve" in get_source
     assert '"backup_reserve": round(displayed_backup_reserve * 100)' in get_source
-    assert "round(applied_backup_reserve * 100)" in get_source
+    # The read-only applied reserve follows a Controlled Calibration drain.
+    assert "round(opt_coordinator.active_optimizer_reserve * 100)" in get_source
+    assert "if applied_backup_reserve is not None" in get_source
     assert '"auto_applied_optimizer_reserve": None' in get_source
 
 

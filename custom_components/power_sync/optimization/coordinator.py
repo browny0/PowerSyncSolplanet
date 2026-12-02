@@ -1918,6 +1918,74 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._schedule_calibration_reserve_notice(override, normal_reserve, state)
         return plan.soc_ceiling_slots, plan.soc_floor_slots
 
+    def _calibration_pauses_cost_neutral(
+        self,
+        plan: CostNeutralPlan | None,
+        soc_ceilings: list[float | None] | None,
+        cost_neutral_status: dict[str, Any] | None,
+    ) -> bool:
+        """Pause Cost Neutral while a Controlled Calibration drain is planned.
+
+        Cost Neutral's daily earnings cap is a hard LP constraint and the
+        calibration drain target is soft, so the cap blocked the export that
+        drains the battery (owner report 2026-12-02). The two genuinely
+        conflict: the drain earns export credit Cost Neutral would refuse.
+        While the drain is planned the solve runs without Cost Neutral; once
+        drained (refill and hold) or with no calibration, it applies again.
+        Both status payloads say so instead of the drain silently stalling.
+        """
+        if plan is None or not soc_ceilings or all(
+            value is None for value in soc_ceilings
+        ):
+            return False
+        status = getattr(self, "_last_controlled_calibration", None)
+        if isinstance(status, dict):
+            status["cost_neutral_paused"] = True
+        paused = {
+            **(cost_neutral_status or {}),
+            "effective_mode": "profit_max" if self.profit_max_mode else "standard",
+            "reason": "paused_for_controlled_calibration",
+            "paused_for_controlled_calibration": True,
+        }
+        if isinstance(cost_neutral_status, dict):
+            cost_neutral_status.clear()
+            cost_neutral_status.update(paused)
+        self._cost_neutral_status = paused
+        _LOGGER.debug(
+            "Controlled calibration: Cost Neutral paused while the drain is planned"
+        )
+        return True
+
+    def _calibration_refill_releases_profit_max_holds(
+        self,
+        holds: list[bool],
+        soc_ceilings: list[float | None] | None,
+        soc_floors: list[float | None] | None,
+    ) -> list[bool] | None:
+        """Release Profit Max solar-export holds inside the calibration refill.
+
+        A Profit Max hold blocks battery charging so solar is exported, a hard
+        LP bound that outranks the soft refill target: a hold inside the
+        refill window left the calibration short of full. The refill runs from
+        the drain target (or now) to the last full-hold target; holds there are
+        released and the calibration status says so. Holds outside stay.
+        """
+        if not holds or not soc_floors:
+            return None
+        floor_idx = [i for i, v in enumerate(soc_floors) if v is not None]
+        if not floor_idx:
+            return None
+        ceiling_idx = [i for i, v in enumerate(soc_ceilings or []) if v is not None]
+        start = max(ceiling_idx) + 1 if ceiling_idx else 0
+        end = min(len(holds), max(floor_idx) + 1)
+        released = sum(1 for i in range(start, end) if holds[i])
+        if not released:
+            return None
+        status = getattr(self, "_last_controlled_calibration", None)
+        if isinstance(status, dict):
+            status["profit_max_holds_released"] = released
+        return [bool(v) and not start <= i < end for i, v in enumerate(holds)]
+
     @staticmethod
     def _calibration_reserve_fields(
         override: float | None, normal_reserve: float | None, drain_target: float | None,
@@ -1933,6 +2001,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _calibration_capped_reserve(self, reserve: float | None) -> float | None:
         """Apply the Controlled Calibration drain reserve to a solve floor."""
+        return _calibration_reserve_cap(self, reserve)
+
+    @property
+    def active_optimizer_reserve(self) -> float:
+        """Optimiser reserve in force now, as a ratio.
+
+        Auto-Apply keeps writing its forecast floor to ``backup_reserve``, the
+        normal reserve that returns after a Controlled Calibration drain. The
+        solve and export guard use the drain target meanwhile, so reports of
+        the applied reserve must too.
+        """
+        reserve = self._reserve_ratio(self._config.backup_reserve, 0.0) or 0.0
         return _calibration_reserve_cap(self, reserve)
 
     def _schedule_calibration_reserve_notice(
@@ -3415,13 +3495,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 round(manual_reserve * 100)
             )
         recommendation["applied_optimizer_reserve_percent"] = int(
-            round(current_ratio * 100)
+            round(_calibration_reserve_cap(self, current_ratio) * 100)
         )
         if math.isclose(target_ratio, current_ratio, abs_tol=0.0001):
             return None
 
         recommendation["applied_optimizer_reserve_percent"] = int(
-            round(target_ratio * 100)
+            round(_calibration_reserve_cap(self, target_ratio) * 100)
         )
         return target_ratio
 
@@ -8766,6 +8846,40 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 battery_export_allowed=battery_export_allowed,
                 grid_charge_allowed=grid_charge_allowed,
             )
+            if self._calibration_pauses_cost_neutral(
+                cost_neutral_plan, calibration_soc_ceilings, cost_neutral_status,
+            ):
+                cost_neutral_plan = None
+                cost_neutral_cap = None
+                cost_neutral_slots = [False] * len(schedule_timestamps)
+                cost_neutral_forecast_import_cost = 0.0
+                cost_neutral_fixed_cost_allowance = None
+            released_holds = self._calibration_refill_releases_profit_max_holds(
+                profit_max_solar_export_slots,
+                calibration_soc_ceilings,
+                calibration_soc_floors,
+            )
+            if released_holds is not None:
+                profit_max_solar_export_slots = released_holds
+                battery_charge_blocked = [
+                    bool(hard) or bool(profit)
+                    for hard, profit in zip(
+                        hard_battery_charge_blocked,
+                        profit_max_solar_export_slots,
+                        strict=False,
+                    )
+                ]
+                self._last_profit_max_solar_export_slots = list(
+                    profit_max_solar_export_slots
+                )
+                spread_import_blocked = [
+                    bool(blocked) or not bool(allowed)
+                    for blocked, allowed in zip(
+                        battery_charge_blocked,
+                        grid_charge_allowed,
+                        strict=False,
+                    )
+                ]
 
             async def _run_optimizer_once(
                 reserve_floor: float | None = None,
@@ -9231,8 +9345,18 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         final_recommendation["auto_apply_enabled"] = bool(
                             self.auto_apply_reserve_enabled
                         )
+                        # Report the Controlled Calibration drain floor the
+                        # rerun solved against, not the normal reserve.
+                        applied_report_floor = applied_reserve_floor
+                        calibration_floor_now = getattr(
+                            self, "_calibration_reserve_override", None
+                        )
+                        if calibration_floor_now is not None:
+                            applied_report_floor = min(
+                                applied_report_floor, calibration_floor_now
+                            )
                         final_recommendation["applied_optimizer_reserve_percent"] = int(
-                            round(applied_reserve_floor * 100)
+                            round(applied_report_floor * 100)
                         )
                         result.reserve_recommendation = final_recommendation
             if not self._enabled:
@@ -13341,7 +13465,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if effective_action == "idle" and not economic_hold:
                 try:
                     soc_now, _ = await self._get_battery_state()
-                    opt_reserve = self._config.backup_reserve
+                    opt_reserve = self.active_optimizer_reserve
                     if opt_reserve + 0.005 < soc_now <= opt_reserve + 0.05:
                         hw_reserve_pct = self._startup_backup_reserve or 0
                         _LOGGER.debug(
@@ -19368,7 +19492,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         ids = {str(vehicle_id), str(vin or vehicle_id)}
         plans = list(ev_charge_plan or [])
-        if decision.source == "learned":
+        # Included on an estimate: price the plan without the car.
+        if decision.source in ("learned", "nearby"):
             kept = [plan for plan in plans if str(getattr(plan, "vehicle_id", "")) not in ids]
             if len(kept) == len(plans):
                 return None
@@ -22231,12 +22356,12 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             parsed = float(value)
         except (TypeError, ValueError):
             return None
-        if parsed <= 0:
+        if not math.isfinite(parsed) or parsed <= 0:
             return None
-        # Mobile/config flows expose cents/kWh. Internal prices are dollars/kWh.
-        if parsed > 1:
-            parsed = parsed / 100.0
-        return parsed
+        # The settings contract (mobile, HTTP and config flow) is always
+        # minor units/kWh; internal prices are major units/kWh. Never guess:
+        # 1 means 1 c/kWh, not $1/kWh.
+        return round(parsed / 100.0, 8)
 
     @staticmethod
     def _coerce_optional_price(value: Any) -> float | None:
@@ -22745,6 +22870,13 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return None
             return percent
 
+        def _calibration_floor_percent(percent: float | None) -> float | None:
+            # A Controlled Calibration drain lowers the floor in force.
+            override = getattr(self, "_calibration_reserve_override", None)
+            if percent is None or override is None:
+                return percent
+            return min(percent, float(override) * 100.0)
+
         auto_apply_enabled = self.auto_apply_reserve_enabled
         manual_reserve = self.manual_backup_reserve
         if manual_reserve is None and not auto_apply_enabled:
@@ -22780,8 +22912,8 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return {
             "manual_minimum_percent": _percent(manual_reserve, ratio=True),
             "recommended_percent": recommended_percent,
-            "active_software_floor_percent": _percent(
-                getattr(self._config, "backup_reserve", None), ratio=True
+            "active_software_floor_percent": _calibration_floor_percent(
+                _percent(getattr(self._config, "backup_reserve", None), ratio=True)
             ),
             "hardware_baseline_percent": hardware_baseline_percent,
             "hardware_value_quality": (
@@ -23046,7 +23178,7 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             reserve_recommendation.setdefault(
                 "applied_optimizer_reserve_percent",
-                int(round(self._config.backup_reserve * 100)),
+                int(round(self.active_optimizer_reserve * 100)),
             )
 
         # Read monitoring mode from config entry
