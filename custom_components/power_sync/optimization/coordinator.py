@@ -11586,6 +11586,17 @@ class OptimizationCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 # the battery output. Include the solved solar/load contribution
                 # so PV does not displace the planned battery export.
                 requested_w = self._solved_grid_export_power_w(action)
+            elif self.battery_system == "solplanet":
+                try:
+                    requested_w = float(getattr(action, "battery_discharge_w", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    requested_w = 0.0
+                if not math.isfinite(requested_w) or requested_w <= 0:
+                    _LOGGER.warning(
+                        "Optimizer: Solplanet export has no positive finite battery "
+                        "discharge target; commanding 0 W"
+                    )
+                    return 0.0
             else:
                 try:
                     requested_w = float(getattr(action, "power_w", 0.0) or 0.0)

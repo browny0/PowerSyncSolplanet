@@ -6,14 +6,15 @@ import logging
 
 
 _LOGGER = logging.getLogger(__name__)
-INITIAL_RESERVE_W = 500
+INITIAL_RESERVE_W = 200
 PV_MARGIN_W = 50
-STEP_W = 500
+STEP_W = 200
 RAMP_W = 250
 SETTLE_SECONDS = 60
 PROBE_INTERVAL_SECONDS = 300
 MAX_SAMPLE_AGE_SECONDS = 150
 CHANGE_TOLERANCE_W = 100
+LOW_SOLAR_THRESHOLD_W = 200
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,11 @@ class SolplanetExportFeedback:
         self.probe_baseline: ExportSample | None = None
         self.probe_wait_samples = 0
 
-    def initial_limit(self, requested_w: float, sample: ExportSample | None) -> int:
+    def initial_limit(
+        self, requested_w: float, sample: ExportSample | None, *, bypass: bool = False,
+    ) -> int:
+        if bypass:
+            return max(0, int(requested_w))
         solar_w = sample.solar_w if sample else 0
         return max(0, int(min(
             requested_w, self.inverter_limit_w - solar_w - INITIAL_RESERVE_W,
@@ -53,10 +58,21 @@ class SolplanetExportFeedback:
         now: datetime,
         current_w: int,
         requested_w: float,
+        *,
+        bypass: bool = False,
     ) -> tuple[int, str] | None:
         if self.last_sample_at is not None and sample.reported_at <= self.last_sample_at:
             return None
         if self.settle_after is not None and sample.reported_at < self.settle_after:
+            return None
+
+        if bypass:
+            target = max(0, int(requested_w))
+            if target != current_w:
+                return target, "low_solar"
+            self.probe_baseline = None
+            self.probe_wait_samples = 0
+            self.last_sample_at = sample.reported_at
             return None
 
         solar_w = sample.solar_w

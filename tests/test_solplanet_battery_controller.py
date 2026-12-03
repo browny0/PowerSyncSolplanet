@@ -51,6 +51,7 @@ def _install_stubs() -> None:
 _install_stubs()
 
 from power_sync.inverters.solplanet import SolplanetBatteryController
+from power_sync.inverters.solplanet_feedback import ExportSample
 
 
 class _FakeState:
@@ -560,11 +561,15 @@ def _solplanet_coordinator_methods():
         for n in ast.parse(source).body
         if isinstance(n, ast.ClassDef) and n.name == "SolplanetEnergyCoordinator"
     )
-    names = {"force_discharge", "force_charge", "restore_normal", "_refresh_export_from_live_pv"}
+    names = {
+        "force_discharge", "force_charge", "restore_normal",
+        "_refresh_export_from_live_pv", "_low_solar_export_allowed",
+    }
     funcs = [n for n in cls.body if getattr(n, "name", None) in names]
     import math
     ns = {
         "time": time, "math": math, "_LOGGER": logging.getLogger("t"),
+        "ExportSample": ExportSample,
         "DOMAIN": "power_sync", "__package__": "power_sync",
         "dt_util": sys.modules["homeassistant.util.dt"],
     }
@@ -585,6 +590,7 @@ def _live_test_setup(monkeypatch):
         _export_telemetry_stale=False,
         _native_control_allowed=lambda _n: True,
     )
+    fake._low_solar_export_allowed = lambda sample: ns["_low_solar_export_allowed"](fake, sample)
     return ns, hass, fake, clock
 
 
@@ -604,8 +610,8 @@ def test_live_export_adapts_probes_and_preserves_schedule(monkeypatch):
 
     async def exercise():
         assert await ns["force_discharge"](fake, 60, 10000)
-        assert hass.services.calls[0][2]["pout"] == 5500
-        _report(hass, clock, solar=5000, battery=5500)
+        assert hass.services.calls[0][2]["pout"] == 5800
+        _report(hass, clock, solar=5000, battery=5800)
         await ns["_refresh_export_from_live_pv"](fake)
         assert hass.services.calls[-1][2]["value"] == 4950
         # A second coordinator tick with no new sample must not write.
@@ -613,9 +619,9 @@ def test_live_export_adapts_probes_and_preserves_schedule(monkeypatch):
         assert len(hass.services.calls) == 3
         _report(hass, clock, seconds=240, solar=5000, battery=4950)
         await ns["_refresh_export_from_live_pv"](fake)
-        assert hass.services.calls[-1][2]["value"] == 4450
+        assert hass.services.calls[-1][2]["value"] == 4750
         # PV rises when battery export is probed down: reserve that capacity.
-        _report(hass, clock, solar=5500, battery=4450)
+        _report(hass, clock, solar=5500, battery=4750)
         await ns["_refresh_export_from_live_pv"](fake)
         assert fake._controller._last_discharge_power_w == 4450
         assert fake._export_feedback.probe_baseline is None
@@ -638,6 +644,201 @@ def test_pv_headroom_does_not_depend_on_inverter_ac(monkeypatch):
         await ns["_refresh_export_from_live_pv"](fake)
         assert fake._controller._last_discharge_power_w == 2950
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("solar_w", "forecast", "bypass"),
+    [
+        (199, 0.199, True), (200, 0.1, False), (199, 0.2, False),
+        (199, None, False), (199, float("nan"), False),
+        (199, -0.1, False), (199, True, False),
+    ],
+)
+def test_low_solar_bypass_requires_fresh_forecast_and_live_pv(
+    monkeypatch, solar_w, forecast, bypass,
+):
+    ns, hass, fake, clock = _live_test_setup(monkeypatch)
+    hass.data["power_sync"]["entry"]["optimization_coordinator"] = SimpleNamespace(
+        get_current_solar_forecast_kw=lambda: forecast,
+    )
+    hass.states.get("sensor.battery_eq1_pv_power").state = str(solar_w)
+
+    async def exercise():
+        assert await ns["force_discharge"](fake, 60, 10000)
+        expected = 10000 if bypass else 9800 - solar_w
+        assert hass.services.calls[0][2]["pout"] == expected
+
+    asyncio.run(exercise())
+
+
+def test_low_solar_refresh_restores_full_request_without_probe_or_tolerance(monkeypatch):
+    ns, hass, fake, clock = _live_test_setup(monkeypatch)
+    forecast = [1.0]
+    hass.data["power_sync"]["entry"]["optimization_coordinator"] = SimpleNamespace(
+        get_current_solar_forecast_kw=lambda: forecast[0],
+    )
+
+    async def exercise():
+        assert await ns["force_discharge"](fake, 60, 10000)
+        fake._controller._last_discharge_power_w = 9950
+        forecast[0] = 0.1
+        _report(hass, clock, seconds=300, solar=100, battery=9950)
+        await ns["_refresh_export_from_live_pv"](fake)
+        assert hass.services.calls[-1][2]["value"] == 10000
+        _report(hass, clock, seconds=300, solar=100, battery=10000)
+        await ns["_refresh_export_from_live_pv"](fake)
+        assert len(hass.services.calls) == 3
+        _report(hass, clock, solar=2000, battery=10000)
+        await ns["_refresh_export_from_live_pv"](fake)
+        assert hass.services.calls[-1][2]["value"] == 7950
+    asyncio.run(exercise())
+
+
+def test_low_solar_refresh_obeys_guard_and_rechecks_forecast(monkeypatch):
+    ns, hass, fake, clock = _live_test_setup(monkeypatch)
+    forecast = [1.0]
+    hass.data["power_sync"]["entry"]["optimization_coordinator"] = SimpleNamespace(
+        get_current_solar_forecast_kw=lambda: forecast[0],
+    )
+
+    class Guard:
+        deny_on_recheck = True
+
+        async def async_guard_write(self, requested, writer, **kwargs):
+            if not kwargs and self.deny_on_recheck:
+                forecast[0] = None
+            return await writer(min(requested, 7000))
+
+    guard = Guard()
+    hass.data["power_sync"]["entry"]["network_export_guard"] = guard
+
+    async def exercise():
+        assert await ns["force_discharge"](fake, 60, 10000)
+        forecast[0] = 0.1
+        _report(hass, clock, solar=100, battery=5500)
+        await ns["_refresh_export_from_live_pv"](fake)
+        assert len(hass.services.calls) == 2
+        guard.deny_on_recheck = False
+        forecast[0] = 0.1
+        await ns["_refresh_export_from_live_pv"](fake)
+        assert hass.services.calls[-1][2]["value"] == 7000
+    asyncio.run(exercise())
+
+
+def test_low_solar_continuation_and_stale_telemetry_hold(monkeypatch):
+    ns, hass, fake, clock = _live_test_setup(monkeypatch)
+    forecast = [1.0]
+    hass.data["power_sync"]["entry"]["optimization_coordinator"] = SimpleNamespace(
+        get_current_solar_forecast_kw=lambda: forecast[0],
+    )
+
+    async def exercise():
+        assert await ns["force_discharge"](fake, 60, 10000)
+        assert fake._controller._last_discharge_power_w == 5800
+        forecast[0] = 0.1
+        _report(hass, clock, solar=100, battery=5500)
+        assert await ns["force_discharge"](fake, 60, 12000)
+        assert fake._controller._last_discharge_power_w == 10000
+        clock.now += timedelta(seconds=151)
+        await ns["_refresh_export_from_live_pv"](fake)
+        assert fake._controller._last_discharge_power_w == 10000
+        assert fake._export_telemetry_stale
+        assert await ns["force_discharge"](fake, 60, 10000)
+        assert fake._controller._last_discharge_power_w == 10000
+
+    asyncio.run(exercise())
+
+
+def test_low_solar_cancels_active_probe_and_normal_probes_resume(monkeypatch):
+    ns, hass, fake, clock = _live_test_setup(monkeypatch)
+    forecast = [1.0]
+    hass.data["power_sync"]["entry"]["optimization_coordinator"] = SimpleNamespace(
+        get_current_solar_forecast_kw=lambda: forecast[0],
+    )
+
+    async def exercise():
+        assert await ns["force_discharge"](fake, 60, 10000)
+        _report(hass, clock, seconds=300, solar=4000, battery=5800)
+        await ns["_refresh_export_from_live_pv"](fake)
+        assert fake._export_feedback.probe_baseline is not None
+        forecast[0] = 0.1
+        _report(hass, clock, solar=100, battery=5600)
+        await ns["_refresh_export_from_live_pv"](fake)
+        assert fake._controller._last_discharge_power_w == 10000
+        assert fake._export_feedback.probe_baseline is None
+        forecast[0] = None
+        _report(hass, clock, seconds=300, solar=100, battery=10000)
+        await ns["_refresh_export_from_live_pv"](fake)
+        assert fake._controller._last_discharge_power_w == 9850
+        _report(hass, clock, seconds=60, solar=100, battery=9850)
+        await ns["_refresh_export_from_live_pv"](fake)
+        assert fake._controller._last_discharge_power_w == 9650
+        assert fake._export_feedback.probe_baseline is not None
+
+    asyncio.run(exercise())
+
+
+def test_export_info_logs_show_request_headroom_and_guarded_result(monkeypatch, caplog):
+    import logging
+    ns, hass, fake, clock = _live_test_setup(monkeypatch)
+    caplog.set_level(logging.INFO, logger="t")
+
+    class Guard:
+        async def async_guard_write(self, requested, writer, **kwargs):
+            return await writer(min(requested, 2500))
+
+    hass.data["power_sync"]["entry"]["network_export_guard"] = Guard()
+
+    async def exercise():
+        assert await ns["force_discharge"](fake, 60, 10000)
+        _report(hass, clock, solar=7000, battery=5500)
+        await ns["_refresh_export_from_live_pv"](fake)
+        _report(hass, clock, solar=7000, battery=2500)
+        await ns["_refresh_export_from_live_pv"](fake)
+
+    asyncio.run(exercise())
+    messages = [record.getMessage() for record in caplog.records]
+    initial = next(message for message in messages if "initial decision" in message)
+    assert "measured_pv=4000 W" in initial
+    assert "initial_reserve=200 W" in initial
+    assert "requested_export=10000 W" in initial
+    assert "calculated_battery_limit=5800 W" in initial
+    assert "schedule_write=succeeded" in initial
+    decision = next(message for message in messages if "pv_headroom=2950 W" in message)
+    for text in (
+        "measured_pv=7000 W", "inverter_capacity=10000 W", "buffer=50 W",
+        "requested_export=10000 W", "headroom_ceiling=2950 W",
+        "previous_battery_limit=5800 W", "proposed_battery_limit=2950 W",
+    ):
+        assert text in decision
+    result = next(message for message in messages if "guard_authorized=2500 W" in message)
+    assert "applied_battery_limit=2500 W" in result
+    assert "schedule_write=succeeded" in result
+    assert any("decision=adjust" in message and "previous_battery_limit=2500 W" in message
+               for message in messages)
+
+
+def test_probe_log_reports_baseline_pv_used_for_headroom(monkeypatch, caplog):
+    import logging
+    from power_sync.inverters.solplanet_feedback import ExportSample
+
+    ns, hass, fake, clock = _live_test_setup(monkeypatch)
+    caplog.set_level(logging.INFO, logger="t")
+
+    async def exercise():
+        assert await ns["force_discharge"](fake, 60, 10000)
+        fake._controller._last_discharge_power_w = 4450
+        fake._export_feedback.probe_baseline = ExportSample(5500, 4950, clock.now)
+        _report(hass, clock, solar=4000, battery=4450)
+        await ns["_refresh_export_from_live_pv"](fake)
+
+    asyncio.run(exercise())
+    message = next(record.getMessage() for record in caplog.records
+                   if "Solplanet export decision:" in record.getMessage())
+    assert "measured_pv=4000 W" in message
+    assert "effective_pv=5500 W" in message
+    assert "pv_headroom=4450 W" in message
+    assert "decision=finish_probe" in message
 
 
 @pytest.mark.parametrize(
@@ -672,6 +873,25 @@ def test_probe_preserves_pre_probe_pv_when_current_pv_falls():
     assert feedback.propose(sample, later, 4450, 10000) == (4450, "finish_probe")
 
 
+@pytest.mark.parametrize(
+    ("battery_after", "expected"),
+    [(5601, None), (5600, (5850, "finish_probe")), (5599, (5850, "finish_probe"))],
+)
+def test_200w_probe_requires_at_least_200w_battery_decrease(battery_after, expected):
+    from power_sync.inverters.solplanet_feedback import ExportSample, SolplanetExportFeedback
+
+    now = datetime(2026, 11, 19, 14, 52, tzinfo=timezone.utc)
+    feedback = SolplanetExportFeedback(10000)
+    feedback.schedule_written(now)
+    probe_time = now + timedelta(seconds=300)
+    baseline = ExportSample(4000, 5800, probe_time)
+    assert feedback.propose(baseline, probe_time, 5800, 10000) == (5600, "probe")
+    feedback.applied(baseline, probe_time, "probe", wrote=True)
+    later = probe_time + timedelta(seconds=60)
+    sample = ExportSample(4000, battery_after, later)
+    assert feedback.propose(sample, later, 5600, 10000) == expected
+
+
 @pytest.mark.parametrize("inverter_state", ["missing", "unknown", "negative", "stale"])
 def test_export_sample_does_not_require_inverter_ac(inverter_state):
     hass = _FakeHass()
@@ -704,7 +924,7 @@ def test_live_export_stale_samples_and_continuation_hold_limit(monkeypatch):
         assert fake._export_telemetry_stale
         assert len(hass.services.calls) == 2
         assert await ns["force_discharge"](fake, 60, 10000)
-        assert hass.services.calls[-2][2]["pout"] == 5500
+        assert hass.services.calls[-2][2]["pout"] == 5800
         _report(hass, clock, solar=7000, battery=5500)
         await ns["_refresh_export_from_live_pv"](fake)
         assert hass.services.calls[-1][2]["value"] == 2950
@@ -712,11 +932,11 @@ def test_live_export_stale_samples_and_continuation_hold_limit(monkeypatch):
     asyncio.run(exercise())
 
 
-def test_live_export_without_initial_telemetry_reserves_500w(monkeypatch):
+def test_live_export_without_initial_telemetry_reserves_200w(monkeypatch):
     ns, hass, fake, clock = _live_test_setup(monkeypatch)
     hass.states.get("sensor.battery_eq1_pv_power").state = "unavailable"
     assert asyncio.run(ns["force_discharge"](fake, 60, 10000))
-    assert hass.services.calls[0][2]["pout"] == 9500
+    assert hass.services.calls[0][2]["pout"] == 9800
     assert fake._export_telemetry_stale
 
 
@@ -749,14 +969,14 @@ def test_probe_waits_for_battery_response_and_abandons_after_three_samples(monke
 
     async def exercise():
         assert await ns["force_discharge"](fake, 60, 10000)
-        _report(hass, clock, seconds=300, solar=4000, battery=5500)
+        _report(hass, clock, seconds=300, solar=4000, battery=5800)
         await ns["_refresh_export_from_live_pv"](fake)
-        assert hass.services.calls[-1][2]["value"] == 5000
+        assert hass.services.calls[-1][2]["value"] == 5600
         for _ in range(3):
-            _report(hass, clock, solar=4500, battery=5500)
+            _report(hass, clock, solar=4200, battery=5800)
             await ns["_refresh_export_from_live_pv"](fake)
         assert fake._export_feedback.probe_baseline is None
-        assert fake._controller._last_discharge_power_w == 5000
+        assert fake._controller._last_discharge_power_w == 5600
         assert len(hass.services.calls) == 3
     asyncio.run(exercise())
 
@@ -766,10 +986,10 @@ def test_pv_increase_reduces_limit_even_if_probe_battery_response_is_unconfirmed
 
     async def exercise():
         assert await ns["force_discharge"](fake, 60, 10000)
-        _report(hass, clock, seconds=300, solar=4000, battery=5500)
+        _report(hass, clock, seconds=300, solar=4000, battery=5800)
         await ns["_refresh_export_from_live_pv"](fake)
-        assert hass.services.calls[-1][2]["value"] == 5000
-        _report(hass, clock, solar=7000, battery=5500)
+        assert hass.services.calls[-1][2]["value"] == 5600
+        _report(hass, clock, solar=7000, battery=5800)
         await ns["_refresh_export_from_live_pv"](fake)
         assert hass.services.calls[-1][2]["value"] == 2950
     asyncio.run(exercise())
@@ -790,7 +1010,7 @@ def test_failed_live_write_retries_same_fresh_sample(monkeypatch):
         monkeypatch.setattr(hass.services, "async_call", flaky)
         _report(hass, clock, solar=6000)
         await ns["_refresh_export_from_live_pv"](fake)
-        assert fake._controller._last_discharge_power_w == 5500
+        assert fake._controller._last_discharge_power_w == 5800
         failures[0] = False
         await ns["_refresh_export_from_live_pv"](fake)
         assert hass.services.calls[-1][2]["value"] == 3950

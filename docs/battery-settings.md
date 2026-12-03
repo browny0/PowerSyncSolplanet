@@ -57,29 +57,41 @@ importing and negative while exporting. When no house-load sensor is available,
 PowerSync estimates load from solar, grid, and battery power.
 
 Set **Inverter AC capacity** to the inverter's total AC rating. PowerSync uses
-live Solplanet PV and battery power, not a solar forecast or inverter AC
-output, to manage headroom during a PowerSync-requested battery export. At the
-start it reserves the measured PV plus 500 W. It then targets inverter
+live Solplanet PV and battery power, not inverter AC output, to manage
+headroom during a PowerSync-requested battery export. At the
+start it reserves the measured PV plus 200 W. It then targets inverter
 capacity minus measured PV minus 50 W, subject to the requested power and
 battery maximum. It increases the battery limit in steps of at most 250 W,
 or reduces it when PV needs the capacity. Changes of 100 W or less are
 ignored to limit unnecessary writes, so actual headroom can differ from 50 W.
-This estimate does not account for conversion losses.
+This estimate does not account for conversion losses. When both the current
+optimizer solar forecast and fresh measured PV are strictly below 200 W,
+PowerSync bypasses the PV reserve, headroom and probes and applies the permitted
+requested battery power. It returns to live-PV feedback when either reading is
+200 W or higher or the forecast is missing or stale. Stale or missing live
+telemetry still holds the last limit. A forecast is fresh for up to twice the
+configured optimization interval.
 
 About every five minutes, when the battery is discharging close to its limit,
-PowerSync briefly reduces the limit by 500 W to reveal capacity for potentially
+PowerSync briefly reduces the limit by 200 W to reveal capacity for potentially
 curtailed PV. It waits for fresh, settled readings and requires a measured
-battery decrease before completing the probe. For the probe result it uses
+battery decrease of at least 200 W before completing the probe. Because this
+equals the probe step, measurement variation may prevent confirmation even if
+the battery responded. For the probe result it uses
 the higher of the pre- and post-probe PV readings. A probe that cannot confirm
 a decrease is abandoned after three fresh samples. The requested power, battery
-maximum and network export guard continue to apply.
+maximum and network export guard continue to apply. For optimizer exports the
+requested battery power is the planned total `battery_discharge_w`, including
+the household contribution, rather than the grid-export `power_w`. The
+configured grid-export limit and network guard still constrain the command.
+Manual exports use their requested power.
 
 The Solplanet coordinator checks every 30 seconds; the Solplanet integration
 normally updates these sensors every 60 seconds. PowerSync requires paired
 PV and battery readings no more than 150 seconds old, and waits for new
 readings at least 60 seconds after a power change. If readings are stale or
 unavailable, it holds the last limit and logs a warning. If they are unavailable
-when an export starts, it reserves only 500 W until readings return, so PV can be
+when an export starts, it reserves only 200 W until readings return, so PV can be
 curtailed. Failed writes are retried; stopping or replacing an export ends
 tracking. Tracking is in memory and is not recovered after a Home Assistant
 restart until PowerSync issues a new discharge command. This feedback reduces
@@ -89,7 +101,17 @@ affect probe results. Verify the behavior on your inverter before relying on it.
 Adjustments change the schedule output-power number, leaving schedule slots
 unchanged. The Solplanet integration still reads and writes the full schedule
 payload internally. Optimizer hardware-window extensions can still replace the
-schedule, retaining the current live limit.
+schedule, retaining the current live limit unless the low-solar bypass applies.
+
+For temporary diagnostics, INFO logs include `Solplanet export initial decision`,
+`Solplanet export decision` and `Solplanet export result`. They show the
+requested export power received by the Solplanet coordinator (which may already
+have been limited by a network guard), measured and effective PV, the reserve
+or buffer, inverter capacity, calculated headroom, bypass status and the proposed
+battery limit. The logged headroom ceiling is informational during bypass.
+Result entries report the guard-authorized limit and whether a schedule write
+was confirmed; they do not prove the inverter physically reached that power.
+Decision entries are emitted for fresh, settled readings during an active export.
 
 PowerSync requires the integration's **Replace Schedule Day** and
 **Clear Schedule** actions. A force charge/discharge replaces that day's
