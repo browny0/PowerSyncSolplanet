@@ -23385,3 +23385,161 @@ def test_stale_unavailable_now_zero_never_stops_a_car_that_is_charging(monkeypat
     asyncio.run(actions._dynamic_ev_update_surplus(hass, entry, entry.entry_id, vehicle_id))
 
     assert (0 in set_calls) is expect_stop
+
+
+def test_repeated_stop_request_is_logged_once_per_reason(caplog, monkeypatch):
+    """Live 2026-12-03 the Solar controller logged the same 0 A stop every 30 s,
+    with only the live figures changing."""
+    hass = _Hass([_State("switch.charger_charge_control", "on")])
+    caplog.set_level("INFO", logger="custom_components.power_sync.automations.ev_decisions")
+    clock = [1000.0]
+    monkeypatch.setattr(actions.time, "monotonic", lambda: clock[0])
+
+    def stop(reason):
+        asyncio.run(actions._action_stop_ev_charging(hass, _Entry(), {
+            "charger_type": "generic", "vehicle_id": "generic_ev",
+            "charger_switch_entity": "switch.charger_charge_control",
+            "stop_reason": reason,
+        }))
+
+    stop("Solar Surplus: Surplus: 0.0kW, Allocated: 0.0kW, Battery: 95%, Target: 0A")
+    clock[0] += 30
+    stop("Solar Surplus: Surplus: 0.1kW, Allocated: 0.0kW, Battery: 96%, Target: 0A")
+    clock[0] += 30
+    stop("Waiting for 10:00")
+    clock[0] += actions._STOP_LOG_REPEAT_SECONDS + 1
+    stop("Waiting for 10:00")
+
+    messages = [r.getMessage() for r in caplog.records if "stop requested" in r.getMessage()]
+    assert len(messages) == 3
+    assert "Battery: 95%" in messages[0] and messages[1].endswith("Waiting for 10:00")
+
+
+def test_start_authority_lost_reason_names_the_claiming_owner():
+    from power_sync.automations import ev_ownership
+
+    hass = SimpleNamespace(data={"power_sync": {"entry": {}}})
+    entry = SimpleNamespace(entry_id="entry", data={}, options={})
+    assert actions._start_authority_lost_reason(hass, entry, "VIN", "boost") == (
+        "Tesla command authority for this car changed during the start")
+    ev_ownership.claim_ev_ownership(
+        hass, entry, "VIN", owner="external", owner_mode="external",
+        reason="Awaiting telemetry confirmation of PowerSync stop")
+    assert actions._start_authority_lost_reason(hass, entry, "VIN", "boost") == (
+        "external claimed the car during the start: Awaiting telemetry confirmation of PowerSync stop")
+
+
+def test_dynamic_start_marks_the_car_while_it_runs_and_clears_after(monkeypatch):
+    from power_sync.automations import ev_ownership
+
+    hass = SimpleNamespace(data={"power_sync": {"entry": {}}})
+    entry = SimpleNamespace(entry_id="entry", data={}, options={})
+    seen = []
+
+    async def locked(_hass, _entry, params, _context):
+        seen.append(ev_ownership.powersync_start_in_progress(hass, entry, "VIN"))
+        return True
+
+    monkeypatch.setattr(actions, "_action_start_ev_charging_dynamic_locked", locked)
+    import importlib
+    shared = importlib.import_module("power_sync.automations.shared_generic_charger")
+    monkeypatch.setattr(shared, "start_allowed", lambda *_a, **_k: True)
+    start = getattr(actions._action_start_ev_charging_dynamic, "__wrapped__",
+                    actions._action_start_ev_charging_dynamic)
+    assert asyncio.run(start(hass, entry, {"vehicle_vin": "VIN", "owner_mode": "boost"})) is True
+    assert seen == [True]
+    assert ev_ownership.powersync_start_in_progress(hass, entry, "VIN") is False
+
+
+def test_dynamic_ev_does_not_reapply_headroom_from_cached_site_sample(monkeypatch):
+    """Ticket 220: a cached site total must not raise the car twice.
+
+    Tesla's cloud aggregate is measured up to a minute before receipt. The
+    first tick spends the measured headroom; a second tick on the same sample
+    used to add that headroom again (3.4 kW -> 6.8 kW) and stacked the car on
+    a battery grid charge until the 40 A main breaker tripped.
+    """
+    loadpoint = "generic_ev"
+    measured_at = datetime.now(timezone.utc) - timedelta(seconds=40)
+    sample = {"grid_power": 5700, "measured_at": measured_at}
+    set_calls: list[int] = []
+
+    async def keep_session(*args, **kwargs):
+        return False
+
+    async def keep_capability(*args, **kwargs):
+        return True
+
+    async def live_status(*args, **kwargs):
+        return {
+            "battery_power": -5000,
+            "grid_power": sample["grid_power"],
+            "solar_power": 0,
+            "load_power": 700,
+            "ev_power": 0,
+            "battery_soc": 60,
+            "site_observed_at": datetime.now(timezone.utc),
+            "site_measured_at": sample["measured_at"],
+        }
+
+    async def import_limit(*args, **kwargs):
+        return 8.74  # 38 A Home Power mains limit at 230 V
+
+    async def set_amps(_hass, _entry, _vehicle, amps, params):
+        set_calls.append(amps)
+        return True
+
+    monkeypatch.setattr(actions, "_release_dynamic_tesla_if_away", keep_session)
+    monkeypatch.setattr(actions, "_clear_ble_dynamic_session_if_unplugged", keep_session)
+    monkeypatch.setattr(actions, "_refresh_dynamic_tesla_charger_capability", keep_capability)
+    monkeypatch.setattr(actions, "_get_tesla_live_status", live_status)
+    monkeypatch.setattr(actions, "_resolve_max_grid_import_kw", import_limit)
+    monkeypatch.setattr(actions, "_set_vehicle_amps", set_amps)
+    monkeypatch.setattr(actions, "_optimizer_planned_battery_charge_kw", lambda *a: None)
+    monkeypatch.setattr(actions, "_optimizer_planned_ev_charge_kw", lambda *a, **k: None)
+
+    state = {
+        "active": True,
+        "charging_started": True,
+        "current_amps": 0,
+        "target_amps": 0,
+        "ownership": {"lease": loadpoint},
+        "params": {
+            "vehicle_vin": loadpoint,
+            "vehicle_id": loadpoint,
+            "dynamic_mode": "battery_target",
+            "owner_mode": "price_level",
+            "charger_type": "generic",
+            "charger_amps_entity": "number.charger_maximum_current",
+            "min_charge_amps": 6,
+            "max_charge_amps": 32,
+            "voltage": 230,
+            "phases": 1,
+            "target_battery_charge_kw": 0,
+            "reserve_battery_charge": False,
+        },
+    }
+    actions._dynamic_ev_state.clear()
+    actions._dynamic_ev_state["entry-1"] = {loadpoint: state}
+    hass = _Hass([])
+
+    # 8.74 - 5.7 kW = 3.04 kW of headroom -> 13 A.
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", loadpoint))
+    assert set_calls == [13]
+
+    # Same pre-command aggregate on the next tick: hold, never 26 A.
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", loadpoint))
+    assert set_calls == [13]
+    assert state["current_amps"] == 13
+
+    # A stale sample that shows an overload still sheds current at once.
+    sample["grid_power"] = 12_800
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", loadpoint))
+    assert set_calls[-1] == 0
+
+    # A reading measured after the change may raise again.
+    state["_ev_rate_changed_at"] = datetime.now(timezone.utc) - timedelta(seconds=60)
+    sample["grid_power"] = 5700
+    sample["measured_at"] = datetime.now(timezone.utc)
+    asyncio.run(actions._dynamic_ev_update(hass, _Entry(), "entry-1", loadpoint))
+    assert set_calls[-1] == 13

@@ -11788,6 +11788,31 @@ def _ble_reads_not_charging(hass, config_entry, prefix, vehicle_id) -> str | Non
     return state
 
 
+_STOP_LOG_REPEAT_SECONDS = 30 * 60
+
+
+def _log_stop_request(hass: HomeAssistant, config_entry: ConfigEntry, vehicle: Any, reason: Any) -> None:
+    """Log a stop request once per reason, not on every 30 s controller tick.
+
+    Live 2026-12-03 the Solar controller re-requested a 0 A stop every cycle,
+    logging the same line every 30 s with only the live numbers changing.
+    """
+    import re
+    from .ev_ownership import EV_DECISION_LOGGER
+
+    reason = str(reason)
+    # Live figures (kW, %, A) change every tick; compare the reason without them.
+    key = re.sub(r"-?\d+(?:\.\d+)?", "#", reason)
+    runtime = hass.data.setdefault(DOMAIN, {}).setdefault(config_entry.entry_id, {})
+    logged = runtime.setdefault("_ev_stop_request_logged", {})
+    now = time.monotonic()
+    previous = logged.get(str(vehicle))
+    if previous and previous[0] == key and now - previous[1] < _STOP_LOG_REPEAT_SECONDS:
+        return
+    logged[str(vehicle)] = (key, now)
+    EV_DECISION_LOGGER.info("EV decision: %s -> stop requested: %s", vehicle, reason)
+
+
 @guard_ev_control
 async def _action_stop_ev_charging(
     hass: HomeAssistant,
@@ -11803,11 +11828,10 @@ async def _action_stop_ev_charging(
     from .shared_generic_charger import stop_allowed
     if not stop_allowed(hass, config_entry, params):
         return False
-    from .ev_ownership import EV_DECISION_LOGGER
     # Every PowerSync stop is visible on a default (WARNING) install with its
     # reason; live 2026-12-02 a stop left no log line at all.
-    EV_DECISION_LOGGER.info(
-        "EV decision: %s -> stop requested: %s",
+    _log_stop_request(
+        hass, config_entry,
         params.get("vehicle_vin") or params.get("vehicle_id") or "EV",
         params.get("stop_reason")
         or params.get("reason")
@@ -13609,6 +13633,30 @@ def _curtailed_full_battery_idle_ev_probe_kw(
     voltage = config.get("voltage", 240)
     phases = config.get("phases", 1)
     return max(0.0, (min_amps * voltage * phases) / 1000)
+
+
+_EV_RATE_SETTLE_SECONDS = 15.0
+
+
+def _site_sample_predates_ev_rate_change(live_status: Optional[dict], state: dict) -> bool:
+    """Return True when the site reading cannot yet include the last EV rate change.
+
+    The dynamic controller adds measured headroom to the commanded current.
+    A cached site total measured before (or just after) the last change
+    already excludes the car's new draw, so adding its headroom again counts
+    the same capacity twice. Ticket 220: 3.4 kW became 6.8 kW on the next
+    tick and stacked on a battery grid charge until the main breaker tripped.
+    Unknown timestamps keep the existing behaviour.
+    """
+    changed_at = state.get("_ev_rate_changed_at")
+    measured_at = (live_status or {}).get("site_measured_at") or (live_status or {}).get(
+        "site_observed_at"
+    )
+    if not isinstance(changed_at, datetime) or not isinstance(measured_at, datetime):
+        return False
+    if changed_at.tzinfo is None or measured_at.tzinfo is None:
+        return False
+    return measured_at < changed_at + timedelta(seconds=_EV_RATE_SETTLE_SECONDS)
 
 
 def _ev_power_drift_since_site_sample_kw(live_status: dict) -> float:
@@ -20623,6 +20671,15 @@ async def _dynamic_ev_update(
             full_rate_fits = full_rate_fits and raw_new_amps + 1e-9 >= max_amps
         new_amps = max_amps if full_rate_fits else 0
 
+    if new_amps > current_amps and _site_sample_predates_ev_rate_change(live_status, state):
+        _LOGGER.debug(
+            "Dynamic EV: holding %sA (wanted %sA) until a site reading includes "
+            "the last rate change",
+            current_amps,
+            new_amps,
+        )
+        new_amps = current_amps
+
     # In no_grid_import mode, respond immediately to grid imports (don't wait for 1A threshold)
     # Use ev_relevant_grid_kw (excludes battery charging) to avoid throttling due to
     # intentional home battery grid-charging by the LP optimizer
@@ -20641,6 +20698,7 @@ async def _dynamic_ev_update(
             success = await _set_vehicle_amps(hass, config_entry, vehicle_id, new_amps, params)
             if success:
                 state["current_amps"] = _phase_applied_amps(params, new_amps)
+                state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
             return
 
     _LOGGER.debug(
@@ -20719,6 +20777,8 @@ async def _dynamic_ev_update(
                     applied_amps,
                 )
         if success:
+            if applied_amps != current_amps:
+                state["_ev_rate_changed_at"] = datetime.now(dt_timezone.utc)
             state["current_amps"] = applied_amps
             state["target_amps"] = applied_amps
             if tesla_restart_required:
@@ -20763,6 +20823,14 @@ async def _dynamic_ev_update(
                 _LOGGER.debug(f"Dynamic EV: Ended session for {vehicle_id}")
     except Exception as e:
         _LOGGER.debug(f"Dynamic EV: Session tracking failed: {e}")
+
+
+def _ev_starts_in_progress(hass: HomeAssistant, config_entry: ConfigEntry) -> dict:
+    """Per-vehicle count of PowerSync dynamic starts currently running."""
+    from .ev_ownership import EV_STARTS_IN_PROGRESS_KEY
+
+    runtime = hass.data.setdefault(DOMAIN, {}).setdefault(config_entry.entry_id, {})
+    return runtime.setdefault(EV_STARTS_IN_PROGRESS_KEY, {})
 
 
 @guard_ev_control
@@ -20838,9 +20906,21 @@ async def _action_start_ev_charging_dynamic(
             # this attempt's refusal.
             params.pop("_rate_refusal_reason", None)
         refusal_seq = ev_refusal_sequence(hass, config_entry)
-        result = await _action_start_ev_charging_dynamic_locked(
-            hass, config_entry, params, context
-        )
+        # While this start runs the car may begin charging before the session
+        # claims its lease. Live 2026-12-03 the external-session latch read
+        # that as the car ignoring the preceding hand-over stop, claimed the
+        # car and revoked this start after the car had started.
+        starting = _ev_starts_in_progress(hass, config_entry)
+        starting[vehicle_id] = starting.get(vehicle_id, 0) + 1
+        try:
+            result = await _action_start_ev_charging_dynamic_locked(
+                hass, config_entry, params, context
+            )
+        finally:
+            if starting.get(vehicle_id, 0) <= 1:
+                starting.pop(vehicle_id, None)
+            else:
+                starting[vehicle_id] -= 1
         if not result and ev_refusal_sequence(hass, config_entry) == refusal_seq:
             # Guard paths that only log still leave a queryable reason.
             record_ev_refusal(
@@ -20980,6 +21060,20 @@ def _record_dynamic_start_refusal(
 
     command = f"start_{params.get('owner_mode') or params.get('dynamic_mode', 'battery_target')}"
     record_ev_refusal(hass, config_entry, vehicle_id, command=command, reason=reason)
+
+
+def _start_authority_lost_reason(
+    hass: HomeAssistant, config_entry: ConfigEntry, vehicle_id: Any, owner_mode: Any,
+) -> str:
+    """Name what replaced a start's command authority, for the refusal record."""
+    from .ev_ownership import get_ev_ownership
+
+    _, lease = get_ev_ownership(hass, config_entry, vehicle_id)
+    if isinstance(lease, dict) and lease.get("owner_mode") != owner_mode:
+        mode = lease.get("owner_mode") or lease.get("owner") or "another controller"
+        detail = f": {lease['reason']}" if lease.get("reason") else ""
+        return f"{mode} claimed the car during the start{detail}"
+    return "Tesla command authority for this car changed during the start"
 
 
 async def _action_start_ev_charging_dynamic_locked(
@@ -21908,6 +22002,12 @@ async def _action_start_ev_charging_dynamic_locked(
             or solar_state.get("active")
             or get_ev_ownership(hass, config_entry, vehicle_id)[1] is not None
         ):
+            _record_dynamic_start_refusal(
+                hass, config_entry, vehicle_id, params,
+                "the running Solar session could not be handed over"
+                if not teardown_success or solar_state.get("active")
+                else _start_authority_lost_reason(hass, config_entry, vehicle_id, owner_mode),
+            )
             return False
 
     quick_control_obligation = None
@@ -22507,6 +22607,10 @@ async def _action_start_ev_charging_dynamic_locked(
             return False
 
     if not registration_authority():
+        _record_dynamic_start_refusal(
+            hass, config_entry, vehicle_id, params,
+            _start_authority_lost_reason(hass, config_entry, vehicle_id, owner_mode),
+        )
         return False
 
     # Create the periodic update callback for this vehicle
@@ -22681,6 +22785,11 @@ async def _action_start_ev_charging_dynamic_locked(
         "params": full_params,
         "current_amps": initial_current_amps,
         "target_amps": initial_current_amps,
+        # The first loop tick must not re-spend headroom from a site
+        # reading measured before this start rate (ticket 220).
+        "_ev_rate_changed_at": (
+            datetime.now(dt_timezone.utc) if initial_current_amps else None
+        ),
         "cancel_timer": cancel_timer,
         "priority": priority,
         "paused": False,
