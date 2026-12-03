@@ -27703,7 +27703,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             )
         except Exception as e:
             _LOGGER.error("Failed to initialize Localvolts coordinator: %s", e)
-            localvolts_coordinator = None
+        entry.async_on_unload(localvolts_coordinator.async_start_boundary_polling())
 
     # Initialize EPEX Day-Ahead Price Coordinator if configured
     epex_coordinator = None

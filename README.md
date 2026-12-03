@@ -98,6 +98,12 @@ Solar inverters that bypass the battery can be curtailed during negative feed-in
 | **EPEX Day-Ahead** | EU (DE, AT, BE, NL, DK, SE) | Native 15-min day-ahead pricing for Belgium; hourly aggregation elsewhere, with configurable surcharge & tax |
 | **NZ TOU** | New Zealand | Static TOU (Octopus NZ, Electric Kiwi, Contact Energy, Custom) |
 
+Localvolts polling starts 10 seconds after each five-minute boundary and
+retries every 10 seconds until both valid current-interval prices arrive.
+If the API remains unavailable, retries continue into the next interval;
+other PowerSync operations may also request a refresh. This can produce up to
+29 scheduled requests per five-minute interval when prices are delayed.
+
 ---
 
 ## Quick Start
