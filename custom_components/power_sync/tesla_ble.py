@@ -20,7 +20,9 @@ from .const import (
     TESLA_BLE_SENSOR_CHARGER_POWER,
     TESLA_BLE_SENSOR_CHARGING,
     TESLA_BLE_SENSOR_CHARGING_STATE,
+    TESLA_BLE_SENSOR_BLE_DISCONNECTED_TIME,
     TESLA_BLE_SWITCH_CHARGER,
+    TESLA_BLE_TEXT_RUNTIME_VIN,
 )
 
 _COMPANION_SUFFIXES = {"_sample": "sample", "_received": "received"}
@@ -50,6 +52,42 @@ def _registry_entries_for_device(registry: Any, device_id: str) -> list[Any]:
 
 def _normalized_name(value: Any) -> str:
     return " ".join(str(value or "").casefold().split())
+
+
+# Firmware wire format v1 from command_result.h:
+#   1;<seq>;<command>;<param>;refused;<reason>
+_COMMAND_RESULT_FIELDS = 6
+_COMMAND_RESULT_MAX_LENGTH = 255
+
+
+def parse_tesla_ble_command_result(value: Any) -> dict[str, str] | None:
+    """Parse the companion's car-refusal report, or None when it is not one.
+
+    Unknown versions, results and malformed values return None so a newer or
+    corrupted report can never be read as a refusal.
+    """
+    if not isinstance(value, str) or len(value) > _COMMAND_RESULT_MAX_LENGTH:
+        return None
+    parts = value.strip().split(";", _COMMAND_RESULT_FIELDS - 1)
+    if len(parts) != _COMMAND_RESULT_FIELDS:
+        return None
+    version, seq, command, param, result, reason = (part.strip() for part in parts)
+    if (
+        version != "1"
+        or result != "refused"
+        or not seq.isdigit()
+        or not command
+        or not reason
+        or not (param == "?" or param.lstrip("-").isdigit())
+    ):
+        return None
+    return {
+        "seq": seq,
+        "command": command,
+        "param": param,
+        "result": result,
+        "reason": reason,
+    }
 
 
 def get_tesla_ble_companion_state(hass: Any, entity_id: str, suffix: str) -> Any | None:
@@ -223,6 +261,50 @@ def tesla_ble_status_entity_ids(prefix: str) -> tuple[str, str]:
     )
 
 
+class _TeslaBleLinkState:
+    """BLE link state derived from the bridge's disconnected-time sensor."""
+
+    __slots__ = ("entity_id", "state", "attributes", "last_changed",
+                 "last_updated", "last_reported")
+
+    def __init__(self, source: Any, state: str, last_changed: Any) -> None:
+        self.entity_id = getattr(source, "entity_id", None)
+        self.state = state
+        self.attributes = {}
+        self.last_updated = getattr(source, "last_updated", None)
+        self.last_reported = getattr(source, "last_reported", None)
+        self.last_changed = last_changed
+
+
+def get_tesla_ble_connection_state(hass: Any, prefix: str) -> Any | None:
+    """Return the bridge's BLE link to the car (``on`` while connected).
+
+    PowerSync installer-image bridges (runtime ``Tesla VIN`` text entity) learn
+    the car's address at runtime, but their upstream ``BLE Status`` entity is an
+    advertisement-presence sensor bound to the compile-time placeholder MAC, so
+    it reads ``off`` forever. On those bridges the component's own
+    ``BLE Disconnected Time`` sensor is the link state: it publishes 0 once the
+    link is established and counts seconds while disconnected.
+    """
+    connection = hass.states.get(TESLA_BLE_BINARY_CONNECTION_STATUS.format(prefix=prefix))
+    if connection is None or hass.states.get(TESLA_BLE_TEXT_RUNTIME_VIN.format(prefix=prefix)) is None:
+        return connection
+    duration = hass.states.get(TESLA_BLE_SENSOR_BLE_DISCONNECTED_TIME.format(prefix=prefix))
+    if duration is None:
+        return connection
+    try:
+        seconds = float(duration.state)
+    except (TypeError, ValueError):
+        seconds = math.nan
+    if not math.isfinite(seconds) or seconds < 0:
+        return _TeslaBleLinkState(duration, "unavailable", getattr(duration, "last_changed", None))
+    if seconds == 0:
+        return _TeslaBleLinkState(duration, "on", getattr(duration, "last_changed", None))
+    updated = getattr(duration, "last_updated", None)
+    since = updated - timedelta(seconds=seconds) if isinstance(updated, datetime) else updated
+    return _TeslaBleLinkState(duration, "off", since)
+
+
 def get_tesla_ble_status_state(hass: Any, prefix: str) -> Any | None:
     """Return vehicle connectivity, respecting both node and BLE status.
 
@@ -231,9 +313,9 @@ def get_tesla_ble_status_state(hass: Any, prefix: str) -> Any | None:
     Wi-Fi node does not prove a vehicle BLE connection. When both exist they
     must both be on; retain node-only compatibility and component-only discovery.
     """
-    node_id, connection_id = tesla_ble_status_entity_ids(prefix)
+    node_id, _connection_id = tesla_ble_status_entity_ids(prefix)
     node = hass.states.get(node_id)
-    connection = hass.states.get(connection_id)
+    connection = get_tesla_ble_connection_state(hass, prefix)
     if node is not None and str(node.state).lower() != "on":
         return node
     return connection if connection is not None else node
@@ -241,7 +323,7 @@ def get_tesla_ble_status_state(hass: Any, prefix: str) -> Any | None:
 
 def get_tesla_ble_connected_at(hass: Any, prefix: str) -> datetime | None:
     """Return when the bridge's BLE link to the car last came up, if it is up."""
-    connection = hass.states.get(TESLA_BLE_BINARY_CONNECTION_STATUS.format(prefix=prefix))
+    connection = get_tesla_ble_connection_state(hass, prefix)
     if connection is None or connection.state != "on":
         return None
     connected_at = getattr(connection, "last_changed", None) or getattr(connection, "last_updated", None)
