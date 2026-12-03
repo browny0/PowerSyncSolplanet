@@ -25,7 +25,10 @@ it counts as available for the car, less the household buffer. Charging the
 car may therefore reduce the rate at which the home battery charges. Below the
 minimum, the battery has priority: the car waits unless parallel charging is
 enabled and sufficient solar remains after the configured battery charge-rate
-reserve and other safety checks.
+reserve and other safety checks. At or above the minimum, that parallel reserve
+does not reduce the live surplus. Smart Schedule forecasts may still reserve
+the configured rate when battery charging is planned because they do not have
+a future battery SoC for this calculation.
 
 For a Tesla Wall Connector with a local Home Assistant entry, PowerSync can
 match the connector's serial number to the vehicle reported by Tesla Fleet or

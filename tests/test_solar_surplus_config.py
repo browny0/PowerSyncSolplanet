@@ -127,6 +127,7 @@ def test_solar_price_gate_blocks_high_or_missing_price_but_allows_deadline():
 # --- Shared surplus reserves -----------------------------------------------------
 
 from power_sync.solar_surplus_config import (  # noqa: E402
+    battery_at_solar_surplus_minimum,
     forecast_ev_surplus_kw,
     get_household_buffer_kw,
     get_parallel_charge_rate_kw,
@@ -156,10 +157,29 @@ def test_live_parallel_reserve_follows_battery_state():
     config = {"allow_parallel_charging": True, "max_battery_charge_rate_kw": 4.0, "min_battery_soc": 80}
     assert parallel_battery_reserve_kw(config, 50, 0.0, "grid_based") == 4.0  # below minimum
     assert parallel_battery_reserve_kw(config, 90, 0.0, "grid_based") == 0.0  # idle above minimum
-    assert parallel_battery_reserve_kw(config, 90, 1.0, "grid_based") == 4.0  # charging
-    assert parallel_battery_reserve_kw(config, 90, 1.0, "direct") == 3.0      # tops up measured charge
+    assert parallel_battery_reserve_kw(config, 90, 1.0, "grid_based") == 0.0  # charging above minimum
+    assert parallel_battery_reserve_kw(config, 50, 1.0, "direct") == 3.0  # tops up measured charge
     assert parallel_battery_reserve_kw(config, 99, 1.0, "grid_based") == 0.0  # full
     assert parallel_battery_reserve_kw({}, 50, 1.0, "grid_based") == 0.0      # disabled
+
+
+def test_solar_surplus_minimum_requires_valid_known_soc():
+    config = {"home_battery_minimum": 80, "min_battery_soc": 20}
+    for soc in (None, True, "90", -1, 101, float("nan"), float("inf")):
+        assert not battery_at_solar_surplus_minimum(config, soc)
+    assert not battery_at_solar_surplus_minimum(config, 79.9)
+    assert battery_at_solar_surplus_minimum(config, 80)
+    assert battery_at_solar_surplus_minimum(config, 100)
+
+
+def test_parallel_reserve_keeps_unknown_soc_and_nearly_full_behavior():
+    config = {
+        "allow_parallel_charging": True,
+        "max_battery_charge_rate_kw": 4,
+        "home_battery_minimum": 100,
+    }
+    assert parallel_battery_reserve_kw(config, None, 1, "direct") == 3
+    assert parallel_battery_reserve_kw(config, 99, 1, "grid_based") == 0
 
 
 def test_forecast_surplus_withholds_buffer_and_parallel_rate():
