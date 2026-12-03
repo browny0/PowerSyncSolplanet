@@ -51,6 +51,13 @@ connected over BLE. When both node Status and BLE Status exist, PowerSync requir
 both to be on before using BLE readings as current plug or home evidence. Older
 bridges exposing only one of these entities remain supported.
 
+On a PowerSync installer-image bridge, the **BLE Status** entity watches a
+placeholder address and always reads off, because the bridge learns the car's
+address at runtime. PowerSync reads the bridge's connection to the car from its
+**BLE disconnected time** sensor instead (0 while connected) and turns that
+sensor on automatically if it is still disabled by the firmware's default. A
+sensor you disabled yourself is left alone.
+
 A bridge exposing neither entity gets no vehicle entry of its own, because
 PowerSync cannot tell whether its readings are current. If a Tesla Wall
 Connector reports the plugged-in car's VIN and your Tesla BLE vehicle mapping
@@ -156,6 +163,20 @@ reports `Complete`. This avoids an unnecessary recovery hold when the bridge
 declines to restart a vehicle already at its charge limit. Stale completion
 readings still require the normal fresh-data check. This prevention does not
 clear existing retained commands; use the supported recovery action for those.
+
+When the car itself refuses a BLE Start, PowerSync records the attempt as
+refused rather than unconfirmed, so no recovery hold is created. The car
+refuses Start with `requested`, for example, when it is already asking for
+charge but the charger supplies no power. The EV status then shows
+`car refused Start: requested`. Automatic control waits 15 minutes before
+asking that car again, on any route; a Start you press yourself is sent at
+once. This needs the PowerSync companion firmware with the
+`sensor.<prefix>_powersync_command_result` entity on the same ESPHome device
+as the Charger switch (see [Install the companion
+component](ev-command-recovery.md#install-the-companion-component)). The bridge
+now stops retrying any vehicle action the car refused with a reason, and logs
+the reason as a warning. Without that entity a refused Start stays
+unconfirmed, as before.
 
 A car that stays awake and stopped never produces a new charging-state or
 Asleep update, because Home Assistant suppresses equal values. After a Wake,

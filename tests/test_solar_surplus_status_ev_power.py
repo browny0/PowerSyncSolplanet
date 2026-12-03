@@ -137,8 +137,8 @@ def test_solar_status_uses_normalized_solplanet_telemetry_and_ev_power():
     assert live_status is not None
     calculations = []
 
-    def calculate(status, ev_power, config):
-        calculations.append((status, ev_power, config))
+    def calculate(status, ev_power, config, *, reserve_key):
+        calculations.append((status, ev_power, config, reserve_key))
         return 1.0
 
     namespace = {
@@ -157,7 +157,7 @@ def test_solar_status_uses_normalized_solplanet_telemetry_and_ev_power():
     assert result["success"] is True
     assert result["solar_power_kw"] == 7.3
     assert result["battery_soc"] == 37.0
-    assert calculations == [(live_status, 2.0, {"surplus_calculation": "direct"})]
+    assert calculations == [(live_status, 2.0, {"surplus_calculation": "direct"}, "entry")]
 
 
 def test_price_recommendation_uses_solplanet_site_and_rejects_missing_telemetry():
@@ -198,8 +198,8 @@ def test_price_recommendation_uses_solplanet_site_and_rejects_missing_telemetry(
     )
     calculations = []
 
-    def calculate(status, ev_power, config):
-        calculations.append((status, ev_power, config))
+    def calculate(status, ev_power, config, *, reserve_key):
+        calculations.append((status, ev_power, config, reserve_key))
         return 4.5
 
     namespace = {
@@ -230,6 +230,7 @@ def test_price_recommendation_uses_solplanet_site_and_rejects_missing_telemetry(
     assert calculations[0][0]["solar_power"] == 7300
     assert calculations[0][0]["home_load_basis"] == "excludes_ev"
     assert calculations[0][1] == 2.0
+    assert calculations[0][3] == "entry"
 
     coordinator.last_update_success = False
     result, status = asyncio.run(namespace["get"](obj, None))

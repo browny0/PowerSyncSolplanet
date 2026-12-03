@@ -1350,6 +1350,7 @@ from .tesla_ble import (
     get_tesla_ble_observed_at,
     get_tesla_ble_charging_state,
     get_tesla_ble_plug_state,
+    get_tesla_ble_connection_state,
     get_tesla_ble_status_state,
 )
 from .monitoring import async_prepare_monitoring_handoff, finish_monitoring_handoff
@@ -3277,9 +3278,9 @@ def _get_ev_vehicles_status(hass, entry, *, include_control_evidence=False) -> l
         # however, invalidate older affirmative Fleet evidence when every
         # plug/charging/location/measurement sample has expired. Keep the
         # previous possible load unknown for accounting and cleanup safety.
-        from .tesla_ble import tesla_ble_status_entity_ids
+        from .tesla_ble import get_tesla_ble_connection_state
 
-        connection = hass.states.get(tesla_ble_status_entity_ids(prefix)[1])
+        connection = get_tesla_ble_connection_state(hass, prefix)
         disconnected_at = (
             _ev_power_observed_at(connection)
             if connection is not None and connection.state == "off" else None
@@ -15089,8 +15090,11 @@ def _automation_battery_action_validation_error(data, previous=None):
             (item.get("parameters", {}).get("power_w") == 0 or "target_soc" in item.get("parameters", {})) for item in rows)
         unbound_limits = lambda rows: any(isinstance(item, dict) and item.get("action_type") == "native_site_limits" and
             "approval_revision" not in item.get("parameters", {}) for item in rows)
-        minimum = 2 if extended(actions) or extended(previous_actions) or unbound_limits(actions) or unbound_limits(previous_actions) else 1
-        if data.get("battery_action_contract_version") not in (1, 2) or data["battery_action_contract_version"] < minimum:
+        output_mode = lambda rows: any(isinstance(item, dict) and item.get("action_type") == "battery_output" and
+            "output_mode" in item.get("parameters", {}) for item in rows)
+        minimum = (3 if output_mode(actions) or output_mode(previous_actions) else
+                   2 if extended(actions) or extended(previous_actions) or unbound_limits(actions) or unbound_limits(previous_actions) else 1)
+        if data.get("battery_action_contract_version") not in (1, 2, 3) or data["battery_action_contract_version"] < minimum:
             return "Update this client before editing versioned battery actions"
         return validate_actions(actions)
     return None
@@ -15130,7 +15134,7 @@ class AutomationsView(HomeAssistantView):
             return web.json_response({
                 "success": True,
                 "automations": automations,
-                "battery_action_contract_version": 2,
+                "battery_action_contract_version": 3,
                 "available_vehicles": available_vehicles,
                 "automation_trigger_capabilities": {
                     "grid_import_energy": True,
@@ -16995,7 +16999,7 @@ class EVVehiclesView(HomeAssistantView):
             "transport_quarantined": quarantined,
             "ble_disconnected_updated_at": (
                 observed.isoformat()
-                if (connection := self._hass.states.get(f"binary_sensor.{prefix}_ble_status"))
+                if (connection := get_tesla_ble_connection_state(self._hass, prefix))
                 is not None and connection.state == "off"
                 and (observed := _ev_power_observed_at(connection)) is not None else None
             ),
@@ -19581,7 +19585,9 @@ class SolarSurplusStatusView(HomeAssistantView):
 
             # Grid-based surplus adds the car's own draw back.
             surplus_kw = (
-                _calculate_solar_surplus(live_status, ev_power_kw, solar_config)
+                _calculate_solar_surplus(
+                    live_status, ev_power_kw, solar_config, reserve_key=entry_id
+                )
                 if live_status is not None else 0.0
             )
 
@@ -22826,7 +22832,12 @@ def _site_surplus_kw(
     live_status, _configured = site_live_status(entry_data, dt_util.utcnow())
     if live_status is None:
         return 0.0
-    return round(_calculate_solar_surplus(live_status, ev_power_kw, solar_config), 2)
+    return round(
+        _calculate_solar_surplus(
+            live_status, ev_power_kw, solar_config, reserve_key=entry.entry_id
+        ),
+        2,
+    )
 
 
 class EVLoadpointStatusView(HomeAssistantView):
@@ -23427,7 +23438,9 @@ class PriceRecommendationView(HomeAssistantView):
             home_battery_minimum = get_solar_surplus_min_battery_soc(solar_config)
 
             surplus_kw = (
-                _calculate_solar_surplus(live_status, current_ev_power_kw, solar_config)
+                _calculate_solar_surplus(
+                    live_status, current_ev_power_kw, solar_config, reserve_key=entry_id
+                )
                 if live_status is not None else 0.0
             )
 
