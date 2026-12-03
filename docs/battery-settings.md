@@ -57,31 +57,29 @@ importing and negative while exporting. When no house-load sensor is available,
 PowerSync estimates load from solar, grid, and battery power.
 
 Set **Inverter AC capacity** to the inverter's total AC rating. PowerSync uses
-live Solplanet inverter AC output, PV and battery power, not a solar forecast,
-to manage headroom during a PowerSync-requested battery export. At the start
-it reserves the measured PV plus 500 W. It then aims for inverter AC output
-50 W below the inverter rating, increasing the battery limit in steps of at
-most 250 W or reducing it when the AC reading is above the target. Changes
-of 100 W or less are ignored to limit unnecessary writes, so the actual
-headroom can differ from 50 W. Household consumption does not change this
-inverter output target.
+live Solplanet PV and battery power, not a solar forecast or inverter AC
+output, to manage headroom during a PowerSync-requested battery export. At the
+start it reserves the measured PV plus 500 W. It then targets inverter
+capacity minus measured PV minus 50 W, subject to the requested power and
+battery maximum. It increases the battery limit in steps of at most 250 W,
+or reduces it when PV needs the capacity. Changes of 100 W or less are
+ignored to limit unnecessary writes, so actual headroom can differ from 50 W.
+This estimate does not account for conversion losses.
 
 About every five minutes, when the battery is discharging close to its limit,
 PowerSync briefly reduces the limit by 500 W to reveal capacity for potentially
 curtailed PV. It waits for fresh, settled readings and requires a measured
-battery decrease before completing the probe. It then adjusts according to
-the observed inverter AC headroom. A probe that cannot confirm a decrease is
-abandoned after three fresh samples. The requested power, battery maximum and
-network export guard continue to apply.
+battery decrease before completing the probe. For the probe result it uses
+the higher of the pre- and post-probe PV readings. A probe that cannot confirm
+a decrease is abandoned after three fresh samples. The requested power, battery
+maximum and network export guard continue to apply.
 
 The Solplanet coordinator checks every 30 seconds; the Solplanet integration
-normally updates these sensors every 60 seconds. PowerSync requires PV,
-battery and inverter readings no more than 150 seconds old, and waits for new
-readings at least 60 seconds after a power change. Inverter AC power must be
-available from an unambiguous Solplanet inverter sensor. If readings are stale
-or unavailable, it
-holds the last limit and logs a warning. If they are unavailable when an
-export starts, it reserves only 500 W until readings return, so PV can be
+normally updates these sensors every 60 seconds. PowerSync requires paired
+PV and battery readings no more than 150 seconds old, and waits for new
+readings at least 60 seconds after a power change. If readings are stale or
+unavailable, it holds the last limit and logs a warning. If they are unavailable
+when an export starts, it reserves only 500 W until readings return, so PV can be
 curtailed. Failed writes are retried; stopping or replacing an export ends
 tracking. Tracking is in memory and is not recovered after a Home Assistant
 restart until PowerSync issues a new discharge command. This feedback reduces

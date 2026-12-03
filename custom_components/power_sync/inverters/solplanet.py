@@ -54,7 +54,6 @@ class SolplanetBatteryController:
         self._max_discharge_w = float(max_discharge_kw) * 1000
         self._inverter_ac_limit_w = float(inverter_ac_limit_kw) * 1000
         self._entity_map: dict[str, str] = {}
-        self._inverter_sensor_warning = False
         self._active_schedule_day: str | None = None
         self._active_schedule_slot: dict[str, int | str] | None = None
         self._last_discharge_power_w: int | None = None
@@ -115,50 +114,6 @@ class SolplanetBatteryController:
         )
         if load_power:
             entity_map["load_power"] = load_power
-        battery_unique_id = next(
-            (
-                (entry.unique_id or "").lower()
-                for entry in entries
-                if entry.entity_id == entity_map.get("battery_power")
-            ),
-            "",
-        )
-        battery_prefix = "solplanet_battery_"
-        battery_serial = (
-            battery_unique_id[len(battery_prefix):-3]
-            if battery_unique_id.startswith(battery_prefix)
-            and battery_unique_id.endswith("_pb")
-            else ""
-        )
-        inverter_candidates = [
-            entry
-            for entry in entries
-            if entry.domain == "sensor"
-            and getattr(entry, "platform", None) == "solplanet"
-            and (entry.unique_id or "").lower().startswith("solplanet_")
-            and (entry.unique_id or "").lower().endswith("_pac")
-            and not (entry.unique_id or "").lower().startswith(
-                ("solplanet_battery_", "solplanet_meter_", "solplanet_dongle_")
-            )
-        ]
-        matching = [
-            entry for entry in inverter_candidates
-            if (entry.unique_id or "").lower() == f"solplanet_{battery_serial}_pac"
-            and battery_serial
-        ]
-        if len(matching) == 1:
-            entity_map["inverter_power"] = matching[0].entity_id
-        elif len(inverter_candidates) == 1:
-            entity_map["inverter_power"] = inverter_candidates[0].entity_id
-        elif not self._inverter_sensor_warning:
-            _LOGGER.warning(
-                "Solplanet inverter AC power sensor is missing or ambiguous; "
-                "live export feedback will hold its last limit"
-            )
-            self._inverter_sensor_warning = True
-        if "inverter_power" in entity_map and self._inverter_sensor_warning:
-            _LOGGER.info("Solplanet inverter AC power sensor discovered")
-            self._inverter_sensor_warning = False
         optional_min_soc = self._find_optional_entity_in_entries(entries, "number", ("soc_min",))
         if optional_min_soc:
             entity_map["min_soc"] = optional_min_soc
@@ -240,35 +195,20 @@ class SolplanetBatteryController:
         }
 
     def export_sample(self, now: datetime) -> ExportSample | None:
-        """Return fresh PV, battery and inverter readings, or no sample."""
-        if "inverter_power" not in self._entity_map:
-            self._discover_entities()
+        """Return fresh, paired PV and battery readings, or no sample."""
         solar_w = self._read_number("solar_power")
         battery_w = self._read_number("battery_power")
-        inverter_w = self._read_number("inverter_power")
         reported_at = oldest_entity_report(
             self.hass,
             self._entity_map.get("solar_power"),
             self._entity_map.get("battery_power"),
         )
-        inverter_reported_at = oldest_entity_report(
-            self.hass, self._entity_map.get("inverter_power"),
-        )
-        if (
-            solar_w is None or solar_w < 0 or battery_w is None
-            or inverter_w is None or inverter_w < 0
-            or reported_at is None or inverter_reported_at is None
-        ):
+        if solar_w is None or solar_w < 0 or battery_w is None or reported_at is None:
             return None
-        ages = [
-            (now - stamp).total_seconds()
-            for stamp in (reported_at, inverter_reported_at)
-        ]
-        if any(age < 0 or age > MAX_SAMPLE_AGE_SECONDS for age in ages):
+        age = (now - reported_at).total_seconds()
+        if age < 0 or age > MAX_SAMPLE_AGE_SECONDS:
             return None
-        if abs((reported_at - inverter_reported_at).total_seconds()) > 90:
-            return None
-        return ExportSample(solar_w, battery_w, inverter_w, reported_at, inverter_reported_at)
+        return ExportSample(solar_w, battery_w, reported_at)
 
     def _current_mode(self) -> str | None:
         entity_id = self._entity_map.get("work_mode")

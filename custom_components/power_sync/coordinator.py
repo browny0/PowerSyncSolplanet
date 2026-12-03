@@ -12390,7 +12390,7 @@ class SolplanetEnergyCoordinator(
                 initial_w = feedback.initial_limit(requested_w, sample)
                 if sample is None:
                     _LOGGER.warning(
-                        "Solplanet export has no fresh PV, battery and inverter telemetry; starting with "
+                        "Solplanet export has no fresh PV and battery telemetry; starting with "
                         "only 500 W reserved and holding until telemetry returns"
                     )
             self._export_request = None
@@ -12459,7 +12459,6 @@ class SolplanetEnergyCoordinator(
                     if (
                         latest is None
                         or latest.reported_at != sample.reported_at
-                        or latest.inverter_reported_at != sample.inverter_reported_at
                     ):
                         _LOGGER.warning(
                             "Solplanet export refresh skipped because its telemetry changed or expired"
@@ -12472,10 +12471,8 @@ class SolplanetEnergyCoordinator(
                     feedback.applied(sample, dt_util.utcnow(), applied_kind, wrote=wrote)
                     if wrote:
                         _LOGGER.debug(
-                            "Solplanet live export %s: %.0f W, PV %.0f W, "
-                            "battery %.0f W, inverter AC %.0f W",
-                            applied_kind, authorized_w, sample.solar_w,
-                            sample.battery_w, sample.inverter_w,
+                            "Solplanet live export %s: %.0f W, PV %.0f W, battery %.0f W",
+                            applied_kind, authorized_w, sample.solar_w, sample.battery_w,
                         )
                     return True
 

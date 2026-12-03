@@ -20,9 +20,7 @@ CHANGE_TOLERANCE_W = 100
 class ExportSample:
     solar_w: float
     battery_w: float
-    inverter_w: float
     reported_at: datetime
-    inverter_reported_at: datetime
 
 
 class SolplanetExportFeedback:
@@ -33,7 +31,6 @@ class SolplanetExportFeedback:
         self.settle_after: datetime | None = None
         self.next_probe_at: datetime | None = None
         self.last_sample_at: datetime | None = None
-        self.last_inverter_sample_at: datetime | None = None
         self.probe_baseline: ExportSample | None = None
         self.probe_wait_samples = 0
 
@@ -59,24 +56,20 @@ class SolplanetExportFeedback:
     ) -> tuple[int, str] | None:
         if self.last_sample_at is not None and sample.reported_at <= self.last_sample_at:
             return None
-        if (
-            self.last_inverter_sample_at is not None
-            and sample.inverter_reported_at <= self.last_inverter_sample_at
-        ):
-            return None
-        if self.settle_after is not None and min(
-            sample.reported_at, sample.inverter_reported_at
-        ) < self.settle_after:
+        if self.settle_after is not None and sample.reported_at < self.settle_after:
             return None
 
-        headroom_w = self.inverter_limit_w - sample.inverter_w - PV_MARGIN_W
-        ceiling = max(0, int(min(requested_w, current_w + headroom_w)))
+        solar_w = sample.solar_w
+        if self.probe_baseline is not None:
+            solar_w = max(solar_w, self.probe_baseline.solar_w)
+        ceiling = max(0, int(min(
+            requested_w, self.inverter_limit_w - solar_w - PV_MARGIN_W,
+        )))
         if ceiling < current_w - CHANGE_TOLERANCE_W:
             return ceiling, "adjust"
         if self.probe_baseline is not None:
             if sample.battery_w > self.probe_baseline.battery_w - 200:
                 self.last_sample_at = sample.reported_at
-                self.last_inverter_sample_at = sample.inverter_reported_at
                 self.probe_wait_samples += 1
                 if self.probe_wait_samples >= 3:
                     _LOGGER.warning(
@@ -98,14 +91,12 @@ class SolplanetExportFeedback:
         if ceiling > current_w + CHANGE_TOLERANCE_W:
             return min(ceiling, current_w + RAMP_W), "adjust"
         self.last_sample_at = sample.reported_at
-        self.last_inverter_sample_at = sample.inverter_reported_at
         return None
 
     def applied(
         self, sample: ExportSample, now: datetime, kind: str, *, wrote: bool,
     ) -> None:
         self.last_sample_at = sample.reported_at
-        self.last_inverter_sample_at = sample.inverter_reported_at
         if kind == "probe" and wrote:
             self.probe_baseline = sample
             self.probe_wait_samples = 0

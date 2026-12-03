@@ -626,106 +626,72 @@ def test_live_export_adapts_probes_and_preserves_schedule(monkeypatch):
     asyncio.run(exercise())
 
 
-def test_ac_headroom_accounts_for_conversion_losses(monkeypatch):
+def test_pv_headroom_does_not_depend_on_inverter_ac(monkeypatch):
     ns, hass, fake, clock = _live_test_setup(monkeypatch)
 
     async def exercise():
         assert await ns["force_discharge"](fake, 60, 10000)
-        # DC PV plus battery is 9.5 kW, but only 9.1 kW reaches AC.
-        _report(hass, clock, solar=4000, battery=5500, inverter=9100)
+        _report(hass, clock, solar=7000, battery=5500, inverter=1000)
         await ns["_refresh_export_from_live_pv"](fake)
-        assert hass.services.calls[-1][2]["value"] == 5750
-        _report(hass, clock, solar=4000, battery=5750, inverter=9700)
+        assert hass.services.calls[-1][2]["value"] == 2950
+        _report(hass, clock, solar=7000, battery=2950, inverter=9900)
         await ns["_refresh_export_from_live_pv"](fake)
-        assert hass.services.calls[-1][2]["value"] == 6000
-        _report(hass, clock, solar=4350, battery=6000, inverter=9950)
-        await ns["_refresh_export_from_live_pv"](fake)
-        assert fake._controller._last_discharge_power_w == 6000
+        assert fake._controller._last_discharge_power_w == 2950
     asyncio.run(exercise())
 
 
-def test_probe_preserves_pv_when_inverter_output_stays_clipped(monkeypatch):
-    ns, hass, fake, clock = _live_test_setup(monkeypatch)
+@pytest.mark.parametrize(
+    ("current_w", "solar_w", "requested_w", "expected"),
+    [
+        (5500, 7000, 10000, (2950, "adjust")),
+        (5500, 4000, 10000, (5750, "adjust")),
+        (5500, 4000, 5600, None),
+        (5500, 4400, 10000, None),
+        (5500, 4550, 10000, None),
+        (5500, 4551, 10000, (5399, "adjust")),
+        (5500, 12000, 10000, (0, "adjust")),
+    ],
+)
+def test_pv_feedback_target_and_threshold(current_w, solar_w, requested_w, expected):
+    from power_sync.inverters.solplanet_feedback import ExportSample, SolplanetExportFeedback
 
-    async def exercise():
-        assert await ns["force_discharge"](fake, 60, 10000)
-        _report(hass, clock, seconds=300, solar=4000, battery=5500, inverter=10000)
-        await ns["_refresh_export_from_live_pv"](fake)
-        assert hass.services.calls[-1][2]["value"] == 5000
-        _report(hass, clock, solar=4500, battery=5000, inverter=10000)
-        await ns["_refresh_export_from_live_pv"](fake)
-        assert fake._controller._last_discharge_power_w == 5000
-        assert fake._export_feedback.probe_baseline is None
-    asyncio.run(exercise())
-
-
-def test_each_inverter_and_battery_source_must_report_again(monkeypatch):
-    ns, hass, fake, clock = _live_test_setup(monkeypatch)
-
-    async def exercise():
-        assert await ns["force_discharge"](fake, 60, 10000)
-        _report(hass, clock, solar=4000, battery=5500, inverter=9000)
-        await ns["_refresh_export_from_live_pv"](fake)
-        assert hass.services.calls[-1][2]["value"] == 5750
-        previous_inverter_time = clock.now
-        _report(hass, clock, solar=4000, battery=5750, inverter=9000)
-        hass.states.get("sensor.eq1_inverter_power").last_reported = previous_inverter_time
-        await ns["_refresh_export_from_live_pv"](fake)
-        assert len(hass.services.calls) == 3
-        hass.states.get("sensor.eq1_inverter_power").last_reported = clock.now
-        await ns["_refresh_export_from_live_pv"](fake)
-        assert hass.services.calls[-1][2]["value"] == 6000
-    asyncio.run(exercise())
+    now = datetime(2026, 11, 19, 14, 52, tzinfo=timezone.utc)
+    sample = ExportSample(solar_w, current_w, now)
+    feedback = SolplanetExportFeedback(10000)
+    assert feedback.propose(sample, now, current_w, requested_w) == expected
 
 
-def test_inverter_discovery_matches_battery_and_rejects_ambiguous_candidates():
+def test_probe_preserves_pre_probe_pv_when_current_pv_falls():
+    from power_sync.inverters.solplanet_feedback import ExportSample, SolplanetExportFeedback
+
+    now = datetime(2026, 11, 19, 14, 52, tzinfo=timezone.utc)
+    feedback = SolplanetExportFeedback(10000)
+    feedback.probe_baseline = ExportSample(5500, 4950, now)
+    later = now + timedelta(seconds=60)
+    sample = ExportSample(4000, 4450, later)
+    assert feedback.propose(sample, later, 4450, 10000) == (4450, "finish_probe")
+
+
+@pytest.mark.parametrize("inverter_state", ["missing", "unknown", "negative", "stale"])
+def test_export_sample_does_not_require_inverter_ac(inverter_state):
     hass = _FakeHass()
-    extra = SimpleNamespace(
-        entity_id="sensor.other_inverter_power", unique_id="solplanet_other_pac",
-        domain="sensor", platform="solplanet",
-    )
-    hass.entity_registry._entries.insert(0, extra)
-    controller = _controller(hass)
-    assert asyncio.run(controller.connect())
-    assert controller._entity_map["inverter_power"] == "sensor.eq1_inverter_power"
-
-    for entry in hass.entity_registry._entries:
-        if entry.entity_id == "sensor.battery_eq1_battery_power":
-            entry.unique_id = "legacy_battery_power"
-    assert asyncio.run(controller.connect())
-    assert "inverter_power" not in controller._entity_map
-    assert controller.export_sample(datetime(2026, 11, 19, 14, 52, tzinfo=timezone.utc)) is None
-
-
-@pytest.mark.parametrize("problem", ["stale", "skew", "unknown", "negative"])
-def test_export_sample_requires_fresh_inverter_ac(monkeypatch, problem):
-    ns, hass, fake, clock = _live_test_setup(monkeypatch)
-    assert asyncio.run(fake._controller.connect())
     inverter = hass.states.get("sensor.eq1_inverter_power")
-    if problem == "stale":
-        inverter.last_reported -= timedelta(seconds=151)
-    elif problem == "skew":
-        inverter.last_reported -= timedelta(seconds=91)
-    elif problem == "unknown":
+    if inverter_state == "missing":
+        hass.states._states.pop("sensor.eq1_inverter_power")
+        hass.entity_registry._entries = [
+            entry for entry in hass.entity_registry._entries
+            if entry.entity_id != "sensor.eq1_inverter_power"
+        ]
+    elif inverter_state == "unknown":
         inverter.state = "unavailable"
-    else:
+    elif inverter_state == "negative":
         inverter.state = "-1"
-    assert fake._controller.export_sample(clock.now) is None
-
-
-def test_export_sensor_discovery_recovers_when_inverter_sensor_appears():
-    hass = _FakeHass()
-    inverter_entry = next(
-        entry for entry in hass.entity_registry._entries
-        if entry.entity_id == "sensor.eq1_inverter_power"
-    )
-    hass.entity_registry._entries.remove(inverter_entry)
+    else:
+        inverter.last_reported -= timedelta(seconds=151)
     controller = _controller(hass)
     assert asyncio.run(controller.connect())
     now = datetime(2026, 11, 19, 14, 52, tzinfo=timezone.utc)
-    assert controller.export_sample(now) is None
-    hass.entity_registry._entries.append(inverter_entry)
-    assert controller.export_sample(now).inverter_w == 2000
+    assert controller.export_sample(now).solar_w == 4000
 
 
 def test_live_export_stale_samples_and_continuation_hold_limit(monkeypatch):
@@ -805,7 +771,7 @@ def test_pv_increase_reduces_limit_even_if_probe_battery_response_is_unconfirmed
         assert hass.services.calls[-1][2]["value"] == 5000
         _report(hass, clock, solar=7000, battery=5500)
         await ns["_refresh_export_from_live_pv"](fake)
-        assert hass.services.calls[-1][2]["value"] == 2450
+        assert hass.services.calls[-1][2]["value"] == 2950
     asyncio.run(exercise())
 
 
