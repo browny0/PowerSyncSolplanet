@@ -118,6 +118,12 @@ EV, tariff, or hardware.
 
 The explanation opens with a short headline and four compact answers: **Right now**, **Next**, **Why this plan**, and **Expected outcome**. Every AI provider uses the same brevity limits. Cost comparisons use the supplied plan figures: a higher estimated cost is described as more than the baseline, rather than negative savings. Monitoring-only operation and important forecast limitations stay visible.
 
+### The day ahead
+
+Above those answers, **The day ahead** tells the story of the next 24 hours in two or three sentences, for example: "Export prices are forecast to spike to $3.50/kWh around 6:00 pm. The plan charges the battery to 92% by 3:00 pm, then exports about 10 kWh between 6:00 pm and 8:00 pm, worth about $23.50."
+
+PowerSync works out every fact in the story from the saved plan: price spikes and the export price peak, the main charge and export phases with their battery levels and energy, and the day's lowest and highest battery level. The AI provider only puts these facts into words. It must cite the facts it used, and if its story contains a number or time that is not in those facts, PowerSync replaces it with a plain story built from the same facts. A spike means a price far above the day's typical price, not just a higher evening rate. Times on a later day show the weekday, such as "8:30 am Sat". Forecast prices and the plan can still change, so the story describes the current plan, not a guarantee.
+
 Expand **Details** to see the optional timeline. **Forecast windows** stays collapsed separately; opening it shows only each window’s average solar and home-use power. Expand an individual window for its forecast range and, where available, **Five-minute readings**. These are forecast inputs for the saved plan, not proof of battery activity or the cause of a decision.
 
 If a provider returns a valid but overlong answer, PowerSync shows a short **Plan summary** built from the supplied plan facts without another AI request. Invalid or truncated answers retain the previous explanation or show an error. Generate or refresh an explanation after updating to use the new wording; an older cached explanation is still identified as an older plan.
@@ -661,11 +667,14 @@ Calibration** (off by default) plans that cycle for you instead. The switch
 appears only while Smart Optimization is on, in the dashboard's **Optimiser
 settings** card and under **Configuration** on the LP Optimizer device:
 
-1. **Drain.** The plan discharges the battery to 10% before the cheapest refill
-   window in the forecast, spending the energy on household load and, where
-   battery export is allowed, on export at the best prices before that window.
-2. **Refill.** The battery charges to 100% in that window, from solar first and
-   from the grid where grid charging is allowed.
+1. **Drain.** The plan discharges the battery to 10% before the refill
+   starts, spending the energy on household load and, where battery export is
+   allowed, on export at the best prices before then.
+2. **Refill.** The battery charges to 100% in the cheapest slots in the
+   forecast, the same ones the optimizer would charge in: solar (valued at the
+   export price it gives up) and grid power where grid charging is allowed. If
+   the forecast can't fill the battery, no deadline is set and the plan waits
+   for cheaper energy in later forecasts.
 3. **Hold.** The battery stays full for one hour, then normal planning resumes.
 
 PowerSync never drains below your hardware backup reserve. If the reserve is
@@ -674,8 +683,17 @@ price-cap and blackout settings still apply. If they make 10% or 100%
 unreachable in the forecast, the plan gets as close as it can rather than
 breaking. The cycle only runs while a paired gateway reports the request on
 the local network. It stops as soon as Tesla starts its own calibration or
-the request clears. A request still raised a day after a completed cycle gets
-one more attempt.
+the request clears. The cycle and its planned refill survive a Home Assistant
+restart.
+
+Each request gets at most one cycle. Tesla takes over the battery once per
+request. After that, or after a controlled cycle, the gateway can keep
+CalibrationRequested raised for days while following every command, and
+further full cycles don't clear it. PowerSync then shows the request as
+lingering (`request_lingering_after_tesla_calibration` or
+`request_lingering_after_cycle`) and plans normally. Turning the switch off
+and on doesn't start another cycle for the same request. A new request, raised
+after the old one clears, gets its own cycle.
 
 The switch's attributes show the current phase (`draining`, `refilling`,
 `holding` or `completed`), the planned refill window, and the reason for any
