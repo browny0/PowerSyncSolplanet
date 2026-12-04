@@ -120,9 +120,11 @@ The explanation opens with a short headline and four compact answers: **Right no
 
 ### The day ahead
 
-Above those answers, **The day ahead** tells the story of the next 24 hours in two or three sentences, for example: "Export prices are forecast to spike to $3.50/kWh around 6:00 pm. The plan charges the battery to 92% by 3:00 pm, then exports about 10 kWh between 6:00 pm and 8:00 pm, worth about $23.50."
+Above those answers, **The day ahead** tells the story of the next 24 hours in two or three sentences, for example: "Amber flags a potential export price spike to $3.50/kWh around 6 pm. The plan charges the battery to 92% by 3 pm, then exports about 10 kWh from 6 to 8 pm. Overall, today is expected to come out $12.94 better than the baseline."
 
-PowerSync works out every fact in the story from the saved plan: price spikes and the export price peak, the main charge and export phases with their battery levels and energy, and the day's lowest and highest battery level. The AI provider only puts these facts into words. It must cite the facts it used, and if its story contains a number or time that is not in those facts, PowerSync replaces it with a plain story built from the same facts. A spike means a price far above the day's typical price, not just a higher evening rate. Times on a later day show the weekday, such as "8:30 am Sat". Forecast prices and the plan can still change, so the story describes the current plan, not a guarantee.
+The wording follows how firm a spike is. With Amber, PowerSync passes on Amber's own label for each interval: a **potential** spike is described as potential, and a confirmed one as a spike. Without a label, prices are described as forecast to jump. The story's only dollar figure is the plan's own comparison with the baseline, the same figure as **Expected outcome**, so there is one source of truth rather than an export value that may not obviously match it.
+
+PowerSync works out every fact in the story from the saved plan: price spikes and the export price peak, the main charge and export phases with their battery levels and energy, and the day's lowest and highest battery level. The AI provider only puts these facts into words. It must cite the facts it used, and if its story contains a number or time that is not in those facts, PowerSync replaces it with a plain story built from the same facts. A spike means a price Amber labels as a spike or potential spike, or one far above the day's typical price, not just a higher evening rate. Times read naturally, such as "6 pm" or "from 6 to 8 pm", and a later day shows the weekday, such as "8:30 am Sat". Forecast prices and the plan can still change, so the story describes the current plan, not a guarantee.
 
 Expand **Details** to see the optional timeline. **Forecast windows** stays collapsed separately; opening it shows only each window’s average solar and home-use power. Expand an individual window for its forecast range and, where available, **Five-minute readings**. These are forecast inputs for the saved plan, not proof of battery activity or the cause of a decision.
 
@@ -223,6 +225,37 @@ normal schedule checks.
 
 Cycle diagnostics include all solve attempts, including discarded passes, and
 identify the selected result and fallback reason.
+
+## Fresh 5-minute prices on slower hosts
+
+Amber prices can change every 5 minutes. On smaller hosts such as Home
+Assistant Green or a Raspberry Pi, a full 48-hour plan can take longer than
+that, especially with Cost Neutral or EV charging.
+
+A price update that arrives while a plan is still calculating is queued. As
+soon as that calculation finishes, PowerSync plans again with the newest
+prices instead of skipping the update.
+
+While a full plan is calculating, or when the last one took 20 seconds or
+more, PowerSync also re-plans the next two hours of the current plan against
+the new live price, usually in well under a second. That short update:
+
+- uses the live price only for the current price interval and keeps the
+  forecast for the rest of the two hours;
+- ends the two hours at the battery level the full plan expected;
+- leaves the planned EV charging unchanged;
+- under Cost Neutral, never exports more from the battery than the full plan
+  already planned for each 5-minute slot.
+
+The next full plan replaces the short update. If a new price interval starts
+while a full plan is calculating, the short update is applied to the finished
+plan before its first action is sent. Plans older than an hour are not
+updated this way.
+
+The short update is used only with Amber prices. It is skipped while Manual
+Control, Controlled Calibration, spread import or export, GloBird ZeroHero or
+ZeroCharge allowances, free-import windows, Amber SmartShift or a planned
+backup/V2X energy source applies; the full plan decides, as before.
 
 
 ## Core controls
