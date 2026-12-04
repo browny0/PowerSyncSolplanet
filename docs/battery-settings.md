@@ -59,12 +59,14 @@ PowerSync estimates load from solar, grid, and battery power.
 Set **Inverter AC capacity** to the inverter's total AC rating. PowerSync uses
 live Solplanet PV and battery power, not inverter AC output, to manage
 headroom during a PowerSync-requested battery export. At the
-start it reserves the measured PV plus 200 W. It then targets inverter
-capacity minus measured PV minus 50 W, subject to the requested power and
+start it reserves the measured PV plus 200 W. It then targets the inverter's
+DC input capacity minus measured PV minus 50 W. DC capacity is the AC rating
+divided by the **Inverter efficiency** setting, which defaults to 94% (10,000 W
+AC is about 10,638 W DC) and accepts 50-100%, subject to the requested power and
 battery maximum. It increases the battery limit in steps of at most 250 W,
 or reduces it when PV needs the capacity. Changes of 100 W or less are
 ignored to limit unnecessary writes, so actual headroom can differ from 50 W.
-This estimate does not account for conversion losses. When both the current
+The efficiency is a setting, not a measurement. When both the current
 optimizer solar forecast and fresh measured PV are strictly below 200 W,
 PowerSync bypasses the PV reserve, headroom and probes and applies the permitted
 requested battery power. It returns to live-PV feedback when either reading is

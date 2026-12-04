@@ -46,6 +46,7 @@ class SolplanetBatteryController:
         max_charge_kw: float = 5.0,
         max_discharge_kw: float = 5.0,
         inverter_ac_limit_kw: float = 10.0,
+        inverter_efficiency_percent: float = 94.0,
     ) -> None:
         self.hass = hass
         self._config_entry_id = config_entry_id
@@ -53,6 +54,7 @@ class SolplanetBatteryController:
         self._max_charge_w = float(max_charge_kw) * 1000
         self._max_discharge_w = float(max_discharge_kw) * 1000
         self._inverter_ac_limit_w = float(inverter_ac_limit_kw) * 1000
+        self._inverter_efficiency = float(inverter_efficiency_percent) / 100
         self._entity_map: dict[str, str] = {}
         self._active_schedule_day: str | None = None
         self._active_schedule_slot: dict[str, int | str] | None = None

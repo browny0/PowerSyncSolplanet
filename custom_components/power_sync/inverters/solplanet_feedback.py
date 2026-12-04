@@ -15,6 +15,8 @@ PROBE_INTERVAL_SECONDS = 300
 MAX_SAMPLE_AGE_SECONDS = 150
 CHANGE_TOLERANCE_W = 100
 LOW_SOLAR_THRESHOLD_W = 200
+# Default assumed AC/DC conversion efficiency; configurable per Solplanet entry.
+INVERTER_EFFICIENCY = 0.94
 
 
 @dataclass(frozen=True)
@@ -27,8 +29,13 @@ class ExportSample:
 class SolplanetExportFeedback:
     """Conservatively adjust discharge and periodically test for curtailed PV."""
 
-    def __init__(self, inverter_limit_w: float) -> None:
+    def __init__(
+        self, inverter_limit_w: float, efficiency: float = INVERTER_EFFICIENCY,
+    ) -> None:
         self.inverter_limit_w = inverter_limit_w
+        # The AC rating caps output, so the DC input from PV plus battery can
+        # be higher by the conversion loss.
+        self.dc_capacity_w = inverter_limit_w / efficiency
         self.settle_after: datetime | None = None
         self.next_probe_at: datetime | None = None
         self.last_sample_at: datetime | None = None
@@ -42,7 +49,7 @@ class SolplanetExportFeedback:
             return max(0, int(requested_w))
         solar_w = sample.solar_w if sample else 0
         return max(0, int(min(
-            requested_w, self.inverter_limit_w - solar_w - INITIAL_RESERVE_W,
+            requested_w, self.dc_capacity_w - solar_w - INITIAL_RESERVE_W,
         )))
 
     def schedule_written(self, now: datetime) -> None:
@@ -79,7 +86,7 @@ class SolplanetExportFeedback:
         if self.probe_baseline is not None:
             solar_w = max(solar_w, self.probe_baseline.solar_w)
         ceiling = max(0, int(min(
-            requested_w, self.inverter_limit_w - solar_w - PV_MARGIN_W,
+            requested_w, self.dc_capacity_w - solar_w - PV_MARGIN_W,
         )))
         if ceiling < current_w - CHANGE_TOLERANCE_W:
             return ceiling, "adjust"

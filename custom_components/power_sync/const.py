@@ -625,6 +625,8 @@ CONF_SOLPLANET_BATTERY_CAPACITY_KWH = "solplanet_battery_capacity_kwh"
 CONF_SOLPLANET_INVERTER_AC_LIMIT_KW = "solplanet_inverter_ac_limit_kw"
 DEFAULT_SOLPLANET_BATTERY_CAPACITY_KWH = 51.2
 DEFAULT_SOLPLANET_INVERTER_AC_LIMIT_KW = 10.0
+CONF_SOLPLANET_INVERTER_EFFICIENCY_PERCENT = "solplanet_inverter_efficiency_percent"
+DEFAULT_SOLPLANET_INVERTER_EFFICIENCY_PERCENT = 94.0
 
 # Neovolt / Bytewatt battery system — bridges via pvandenh/NeovoltBattery_ModbusPlugin
 # Install the neovolt integration from HACS first; PowerSync reads/writes its entities.

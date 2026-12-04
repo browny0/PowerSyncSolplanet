@@ -12384,6 +12384,7 @@ class SolplanetEnergyCoordinator(
         max_charge_kw: float = 5.0,
         max_discharge_kw: float = 5.0,
         inverter_ac_limit_kw: float = 10.0,
+        inverter_efficiency_percent: float = 94.0,
         entry_id: str = "",
     ) -> None:
         from .inverters.solplanet import SolplanetBatteryController
@@ -12397,6 +12398,7 @@ class SolplanetEnergyCoordinator(
             max_charge_kw=max_charge_kw,
             max_discharge_kw=max_discharge_kw,
             inverter_ac_limit_kw=inverter_ac_limit_kw,
+            inverter_efficiency_percent=inverter_efficiency_percent,
         )
         self._energy_acc = EnergyAccumulator(hass, "solplanet", entry_id)
         self._validated = False
@@ -12526,7 +12528,10 @@ class SolplanetEnergyCoordinator(
                 continuing = True
                 initial_w = requested_w if bypass else min(requested_w, last_power_w)
             else:
-                feedback = SolplanetExportFeedback(self._controller._inverter_ac_limit_w)
+                feedback = SolplanetExportFeedback(
+                    self._controller._inverter_ac_limit_w,
+                    self._controller._inverter_efficiency,
+                )
                 initial_w = feedback.initial_limit(requested_w, sample, bypass=bypass)
                 if sample is None:
                     _LOGGER.warning(
@@ -12593,7 +12598,7 @@ class SolplanetEnergyCoordinator(
         )
         baseline = feedback.probe_baseline
         effective_pv_w = max(sample.solar_w, baseline.solar_w) if baseline else sample.solar_w
-        pv_headroom_w = max(0, int(feedback.inverter_limit_w - effective_pv_w - PV_MARGIN_W))
+        pv_headroom_w = max(0, int(feedback.dc_capacity_w - effective_pv_w - PV_MARGIN_W))
         ceiling_w = min(power_w, pv_headroom_w)
         bypass = self._low_solar_export_allowed(sample)
         proposal = feedback.propose(sample, now, current_w, power_w, bypass=bypass)
