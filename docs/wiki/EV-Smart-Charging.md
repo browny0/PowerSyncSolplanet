@@ -64,8 +64,6 @@ While Smart Schedule is enabled, changing the target in PowerSync updates the pa
 
 A drop below minimum surplus resets the Start delay. When current Tesla state and measured power confirm a stopped car, PowerSync stops reserving its old commanded load as real consumption. Incomplete readings retain the conservative allowance. Solar Surplus can stop a Tesla that starts charging on plug-in below the home-battery minimum when the same-vehicle readings establish charging and the external-start policy permits control.
 
-Once the home battery reaches the configured minimum SOC, solar currently charging it counts as available for the car, less the household buffer. Charging the car can therefore reduce the rate at which the home battery charges. Below the minimum, the battery has priority: the car waits unless **Parallel Charging** is enabled and sufficient solar remains after the configured **Max Battery Charge Rate** reserve and other safety checks. At or above the minimum, the parallel reserve does not reduce live surplus. Smart Schedule forecasts may still reserve the configured rate for planned battery charging because they do not have a future battery SOC for this calculation.
-
 If the home battery level is unavailable, an already-charging car continues following the surplus while battery thresholds wait for the level to return. A car that has not started, or is paused for the battery, waits for a valid level.
 
 For Tesla Solar Only, live or explicit charging phases take precedence over **Home electrical phases**. At 240 V, 8.1 kW across three phases is about 11 A per phase. If Home Assistant raises the allowed charging-current ceiling during a session, Tesla can receive a higher request when surplus is still sufficient.
