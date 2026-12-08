@@ -24464,6 +24464,23 @@ def test_direct_surplus_never_turns_a_cars_stand_in_draw_into_solar():
     assert actions._calculate_solar_surplus(sunny, 1.92, config) == pytest.approx(2.62)
 
 
+@pytest.mark.parametrize("battery_soc,expected", [(79, 0.7), (80, 2.7)])
+def test_direct_surplus_caps_stand_in_while_respecting_battery_priority(battery_soc, expected):
+    live = {
+        "solar_power": 3000,
+        "grid_power": 0,
+        "battery_power": -2000,
+        "battery_soc": battery_soc,
+        "load_power": 800,
+    }
+    config = {
+        "surplus_calculation": "direct",
+        "household_buffer_kw": 0.3,
+        "home_battery_minimum": 80,
+    }
+    assert actions._calculate_solar_surplus(live, 1.92, config) == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("amps,skew,expected", [
     (2, 0, None),     # a few amps against a whole-kW reading
     (16, 120, None),  # readings from different moments
