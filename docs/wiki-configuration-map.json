@@ -9,13 +9,13 @@
   },
   "source_state": {
     "components": {
-      "config_flow.py": "0b3c0bbd2ce902b10a229febff969e5ef874eb3ed466c6a2233654823254cc55",
-      "const.py": "e2fdc243625fa7633d0023fa2867ba7b3ba715ef104b66aa2b5aa92b7514ff58",
+      "config_flow.py": "7bf0ea0ed6c772e40e8eb63541ef96c471a4a1be54d98a710a342c6a35cbc637",
+      "const.py": "cb15af9624d3455fbec5991871b4c8b2633d879b6db3f8e40f6c7880e52e36cb",
       "battery_backend/profiles.py": "3b97c299bc1c344041d289b09a1cdf7f4d9889c397be449a9b264b761696c80f",
       "battery_backend/discovery.py": "93d1076c674c458dcfb4a180501e6e86087de5f4c4715b94fee8614783440e79",
       "settings_metadata.py": "ea086d3fd143ef9f696ca091b902a0a02462aa508adb13c761dd185ea9db97ad",
-      "strings.json": "15f79bb32d78ccc376050190b8aa3e7c389c215e3ddd565867ac378822f0c838",
-      "translations/en.json": "15f79bb32d78ccc376050190b8aa3e7c389c215e3ddd565867ac378822f0c838",
+      "strings.json": "69fd7d8c4a67f507a07b46f37afb8cbde2186ffa58c5c1f2700d418d7cb51ce0",
+      "translations/en.json": "69fd7d8c4a67f507a07b46f37afb8cbde2186ffa58c5c1f2700d418d7cb51ce0",
       "services.yaml": "42e471d0285f6473807df5bbd2a694256a2b67b47780da65de3279a7e03d920f",
       "switch.py": "dd6651ab5bb1b3558b468b6bd9422142deb5ff833bb79ed5b4e9d4191499fbe5",
       "select.py": "b35fac91e727d9dc6cdc5dd9fc9f1e54519d748307a4b51064b2e4072c01c03e",
@@ -508,8 +508,12 @@
       "config.solax_battery.solax_entity_prefix": "Entity prefix override",
       "config.solax_battery.solax_max_charge_current_a": "Max charge current",
       "config.solax_battery.solax_max_discharge_current_a": "Max discharge current",
+      "config.solplanet_battery.solplanet_dynamic_export_adjustment": "Dynamic adjustment of battery output to avoid PV curtailment",
       "config.solplanet_battery.solplanet_inverter_ac_limit_kw": "Inverter AC capacity",
+      "config.solplanet_battery.solplanet_inverter_efficiency_percent": "Inverter efficiency",
+      "config.solplanet_connection.solplanet_dynamic_export_adjustment": "Dynamic adjustment of battery output to avoid PV curtailment",
       "config.solplanet_connection.solplanet_inverter_ac_limit_kw": "Inverter AC capacity",
+      "config.solplanet_connection.solplanet_inverter_efficiency_percent": "Inverter efficiency",
       "config.sungrow.sungrow_connection_type": "Connection type",
       "config.sungrow.sungrow_host": "Inverter IP address",
       "config.sungrow.sungrow_ihomemanager_host": "iHomeManager control IP address (native control only)",
@@ -977,7 +981,9 @@
       "options.solax_battery_options.solax_entity_prefix": "Entity prefix override",
       "options.solax_battery_options.solax_max_charge_current_a": "Max charge current",
       "options.solax_battery_options.solax_max_discharge_current_a": "Max discharge current",
+      "options.solplanet_connection.solplanet_dynamic_export_adjustment": "Dynamic adjustment of battery output to avoid PV curtailment",
       "options.solplanet_connection.solplanet_inverter_ac_limit_kw": "Inverter AC capacity",
+      "options.solplanet_connection.solplanet_inverter_efficiency_percent": "Inverter efficiency",
       "options.sungrow_connection.sungrow_connection_type": "Connection type",
       "options.sungrow_connection.sungrow_host": "Inverter IP address",
       "options.sungrow_connection.sungrow_ihomemanager_host": "iHomeManager control IP address (native control only)",
@@ -8934,10 +8940,30 @@
     {
       "scope": "config",
       "form": "solplanet_battery",
+      "field": "solplanet_dynamic_export_adjustment",
+      "label": "Dynamic adjustment of battery output to avoid PV curtailment",
+      "page": "Battery-Solplanet.md",
+      "source_line": 5814,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "config",
+      "form": "solplanet_battery",
       "field": "solplanet_inverter_ac_limit_kw",
       "label": "Inverter AC capacity",
       "page": "Battery-Solplanet.md",
       "source_line": 5790,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "config",
+      "form": "solplanet_battery",
+      "field": "solplanet_inverter_efficiency_percent",
+      "label": "Inverter efficiency",
+      "page": "Battery-Solplanet.md",
+      "source_line": 5802,
       "group": null,
       "rendering": "conditional union; see page availability notes"
     },
@@ -8954,10 +8980,30 @@
     {
       "scope": "options",
       "form": "solplanet_connection",
+      "field": "solplanet_dynamic_export_adjustment",
+      "label": "Dynamic adjustment of battery output to avoid PV curtailment",
+      "page": "Battery-Solplanet.md",
+      "source_line": 12274,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "solplanet_connection",
       "field": "solplanet_inverter_ac_limit_kw",
       "label": "Inverter AC capacity",
       "page": "Battery-Solplanet.md",
       "source_line": 12238,
+      "group": null,
+      "rendering": "conditional union; see page availability notes"
+    },
+    {
+      "scope": "options",
+      "form": "solplanet_connection",
+      "field": "solplanet_inverter_efficiency_percent",
+      "label": "Inverter efficiency",
+      "page": "Battery-Solplanet.md",
+      "source_line": 12256,
       "group": null,
       "rendering": "conditional union; see page availability notes"
     }
@@ -13058,11 +13104,27 @@
       "page": "EV-Smart-Charging",
       "status": "documented"
     },
+    "config.solplanet_battery.solplanet_dynamic_export_adjustment": {
+      "page": "Battery-Solplanet",
+      "status": "documented"
+    },
     "config.solplanet_battery.solplanet_inverter_ac_limit_kw": {
       "page": "Battery-Solplanet",
       "status": "documented"
     },
+    "config.solplanet_battery.solplanet_inverter_efficiency_percent": {
+      "page": "Battery-Solplanet",
+      "status": "documented"
+    },
+    "config.solplanet_connection.solplanet_dynamic_export_adjustment": {
+      "status": "source_text_only",
+      "reason": "Config translation only: the active setup form uses solplanet_battery; solplanet_connection is an options form."
+    },
     "config.solplanet_connection.solplanet_inverter_ac_limit_kw": {
+      "status": "source_text_only",
+      "reason": "Config translation only: the active setup form uses solplanet_battery; solplanet_connection is an options form."
+    },
+    "config.solplanet_connection.solplanet_inverter_efficiency_percent": {
       "status": "source_text_only",
       "reason": "Config translation only: the active setup form uses solplanet_battery; solplanet_connection is an options form."
     },
@@ -13070,7 +13132,15 @@
       "page": "Curtailment",
       "status": "documented"
     },
+    "options.solplanet_connection.solplanet_dynamic_export_adjustment": {
+      "page": "Battery-Solplanet",
+      "status": "documented"
+    },
     "options.solplanet_connection.solplanet_inverter_ac_limit_kw": {
+      "page": "Battery-Solplanet",
+      "status": "documented"
+    },
+    "options.solplanet_connection.solplanet_inverter_efficiency_percent": {
       "page": "Battery-Solplanet",
       "status": "documented"
     }
